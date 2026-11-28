@@ -3689,7 +3689,8 @@ _TRANSLATION_SYSTEM_PROMPT = (
     )
 )
 
-TRANSLATE_GEMINI_MODEL = (os.environ.get("TRANSLATE_GEMINI_MODEL") or "gemini-2.5-flash").strip()
+GEMINI_TEXT_MODEL = (os.environ.get("GEMINI_TEXT_MODEL") or "gemini-3.8-flash").strip()
+TRANSLATE_GEMINI_MODEL = (os.environ.get("TRANSLATE_GEMINI_MODEL") or GEMINI_TEXT_MODEL).strip()
 TRANSLATE_GEMINI_TIMEOUT = int(os.environ.get("TRANSLATE_GEMINI_TIMEOUT", "30"))
 # Цепочка fallback-моделей для перевода: если TRANSLATE_GEMINI_MODEL (2.5 Flash)
 # перегружен (429/503), пробуем 2.5 Flash-Lite, затем 3.1 Flash-Lite.
@@ -3697,7 +3698,7 @@ TRANSLATE_GEMINI_FALLBACK_MODELS = [
     m.strip()
     for m in (
         os.environ.get("TRANSLATE_GEMINI_FALLBACK_MODELS")
-        or "gemini-2.5-flash-lite,gemini-3.1-flash-lite"
+        or GEMINI_TEXT_MODEL
     ).split(",")
     if m.strip()
 ]
@@ -3921,13 +3922,14 @@ def translate_gemini_free(text: str, errors: list | None = None) -> str | None:
     prompt = _TRANSLATION_SYSTEM_PROMPT + "\n\nТекст для перевода:\n" + text
     try:
         result, key_no, usage = pool.generate(
-            prompt, max_output_tokens=2000, timeout=GEMINI_FREE_TIMEOUT
+            prompt, max_output_tokens=2000, timeout=GEMINI_FREE_TIMEOUT,
+            model=GEMINI_TEXT_MODEL,
         )
         log_usage(
-            "translate", GEMINI_FREE_MODEL, "gemini",
+            "translate", GEMINI_TEXT_MODEL, "gemini",
             usage.get("promptTokenCount"), usage.get("candidatesTokenCount"),
         )
-        model_label = f"Gemini Free #{key_no} ({GEMINI_FREE_MODEL})"
+        model_label = f"Gemini Free #{key_no} ({GEMINI_TEXT_MODEL})"
         result = parse_gemini_editor_response(result)
         if not result:
             raise ValueError("Пустой ответ от Gemini Free")
@@ -3975,6 +3977,11 @@ def gemini_free_text(
     pool = _get_gemini_free_pool()
     if pool is None:
         return None
+    selected_model = (
+        GEMINI_TEXT_MODEL
+        if operation in {"glossary_edit", "style_edit"}
+        else GEMINI_FREE_MODEL
+    )
     try:
         text, key_no, usage = pool.generate(
             prompt,
@@ -3982,6 +3989,7 @@ def gemini_free_text(
             max_output_tokens=max(max_tokens, 600),
             timeout=timeout,
             json_mode=json_mode,
+            model=selected_model,
         )
     except GeminiPoolExhausted as e:
         print(f"  Gemini Free ({operation}): {e} — идём по прежней цепочке")
@@ -3990,14 +3998,14 @@ def gemini_free_text(
         print(f"  Gemini Free ({operation}) ошибка: {e} — идём по прежней цепочке")
         return None
     log_usage(
-        operation, GEMINI_FREE_MODEL, "gemini",
+        operation, selected_model, "gemini",
         usage.get("promptTokenCount"), usage.get("candidatesTokenCount"),
     )
     if not text:
         return None
     print(f"  ✓ Gemini Free #{key_no}: {operation}")
     if used_model_out is not None:
-        used_model_out.append(f"Gemini Free #{key_no} ({GEMINI_FREE_MODEL})")
+        used_model_out.append(f"Gemini Free #{key_no} ({selected_model})")
     return text
 
 
@@ -4813,11 +4821,15 @@ def gemini_text_completion(
                 headers={"Content-Type": "application/json"},
                 json={
                     "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {
-                        "temperature": 0,
-                        "maxOutputTokens": max_tokens,
-                        "candidateCount": 1,
-                    },
+                    "generationConfig": (
+                        {"maxOutputTokens": max_tokens}
+                        if attempt_model.startswith("gemini-3.8")
+                        else {
+                            "temperature": 0,
+                            "maxOutputTokens": max_tokens,
+                            "candidateCount": 1,
+                        }
+                    ),
                 },
                 timeout=timeout,
             )
