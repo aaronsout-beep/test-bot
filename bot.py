@@ -9857,6 +9857,218 @@ def fetch_fxtwitter_accounts_tweets(accounts: list, limit: int = 50) -> dict:
     print(f"  FxTwitter: аккаунтов успешно={successes}, ошибок={failures}, публикаций={raw_count}")
     return {"tweets": sort_twitter_items_newest_first(results), "raw_count": raw_count, "status": status}
 
+
+def _twitter_item_from_syndication(tweet: dict, account: str) -> dict:
+    if not isinstance(tweet, dict):
+        return {}
+
+    post_id = str(tweet.get("id") or tweet.get("id_str") or "").strip()
+    if not post_id:
+        return {}
+    post_id = post_id.split(".")[0]
+    author_obj = tweet.get("user") if isinstance(tweet.get("user"), dict) else {}
+    author = normalize_twitter_account(
+        author_obj.get("screen_name") or author_obj.get("username") or account
+    ) or account
+    post_url = f"https://x.com/{author}/status/{post_id}"
+    raw = str(tweet.get("text") or tweet.get("full_text") or "").strip()
+    pub_date = str(tweet.get("created_at") or "")
+
+    media_items = []
+    for photo in tweet.get("photos") or []:
+        if isinstance(photo, dict):
+            add_media_item(media_items, photo.get("url") or "", "photo")
+    for detail in tweet.get("mediaDetails") or []:
+        if not isinstance(detail, dict):
+            continue
+        kind = str(detail.get("type") or "").lower()
+        if kind in {"video", "animated_gif"}:
+            variants = ((detail.get("video_info") or {}).get("variants") or [])
+            mp4s = [
+                v for v in variants
+                if isinstance(v, dict)
+                and "mp4" in str(v.get("content_type") or "").lower()
+                and v.get("url")
+            ]
+            if mp4s:
+                best = max(mp4s, key=lambda v: int(v.get("bitrate") or 0) if str(v.get("bitrate") or "0").isdigit() else 0)
+                add_media_item(media_items, best.get("url") or "", "video")
+        else:
+            add_media_item(media_items, detail.get("media_url_https") or detail.get("url") or "", "photo")
+    video = tweet.get("video")
+    if isinstance(video, dict):
+        variants = video.get("variants") or []
+        candidates = [v for v in variants if isinstance(v, dict) and v.get("src")]
+        if candidates:
+            add_media_item(media_items, candidates[0].get("src") or "", "video")
+
+    return {
+        "post_id": post_id,
+        "post_url": post_url,
+        "author": author,
+        "raw": raw,
+        "pub_date": pub_date,
+        "media_items": media_items[:10],
+    }
+
+
+def fetch_x_syndication_account_tweets(account: str, limit: int = 50) -> dict:
+    """Читает публичную ленту профиля через HTML endpoint X Syndication."""
+    account = normalize_twitter_account(account)
+    if not account:
+        return {"tweets": [], "raw_count": 0, "status": "invalid_account"}
+    url = f"https://syndication.twitter.com/srv/timeline-profile/screen-name/{account}"
+    try:
+        response = requests.get(url, headers=REQUEST_HEADERS, timeout=(10, 25))
+        response.raise_for_status()
+        match = re.search(
+            r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
+            response.text,
+            re.I | re.S,
+        )
+        if not match:
+            raise ValueError("в ответе нет __NEXT_DATA__")
+        payload = json.loads(html.unescape(match.group(1)))
+        page_props = ((payload.get("props") or {}).get("pageProps") or {})
+        entries = ((page_props.get("timeline") or {}).get("entries") or [])
+        output = []
+        for entry in entries:
+            content = (entry or {}).get("content") or {}
+            tweet = content.get("tweet") if isinstance(content, dict) else None
+            item = _twitter_item_from_syndication(tweet, account)
+            if item.get("post_id"):
+                output.append(item)
+            if len(output) >= limit:
+                break
+        print(f"  X Syndication @{account}: получено {len(output)} публикаций")
+        return {"tweets": sort_twitter_items_newest_first(output), "raw_count": len(output), "status": "ok"}
+    except Exception as exc:
+        print(f"  X Syndication @{account}: ошибка: {exc}")
+        return {"tweets": [], "raw_count": 0, "status": "fetch_error"}
+
+
+def _rsshub_feed_items(xml_text: str) -> list:
+    """Разбирает RSS/Atom разных версий RSSHub в одинаковые записи."""
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring(xml_text)
+    def local_name(tag):
+        return str(tag).rsplit("}", 1)[-1].lower()
+
+    items = []
+    for element in root.iter():
+        if local_name(element.tag) not in {"item", "entry"}:
+            continue
+        values = {}
+        links = []
+        for child in list(element):
+            name = local_name(child.tag)
+            value = (child.text or "").strip()
+            if name == "link":
+                href = child.attrib.get("href") or value
+                rel = child.attrib.get("rel", "alternate")
+                if href and rel in {"alternate", ""}:
+                    links.append(href)
+            elif name in {"encoded", "description", "content", "summary"}:
+                values.setdefault(name, value)
+            elif name in {"pubdate", "published", "updated", "date"}:
+                values.setdefault("date", value)
+            elif name in {"guid", "id"}:
+                values.setdefault("id", value)
+            elif name == "enclosure" and child.attrib.get("url"):
+                values.setdefault("enclosures", []).append(child.attrib["url"])
+        content_html = values.get("encoded") or values.get("content") or values.get("description") or values.get("summary") or ""
+        text = re.sub(r"<[^>]+>", " ", html.unescape(content_html))
+        text = re.sub(r"\s+", " ", text).strip()
+        items.append({
+            "id": values.get("id") or (links[0] if links else ""),
+            "url": links[0] if links else values.get("id", ""),
+            "content_text": text,
+            "content_html": content_html,
+            "date_published": values.get("date", ""),
+            "image": "",
+            "enclosures": values.get("enclosures", []),
+        })
+    return items
+
+
+def fetch_rsshub_account_tweets(account: str, limit: int = 50) -> dict:
+    """Получает публичную RSSHub-ленту профиля без X cookies и ключа."""
+    account = normalize_twitter_account(account)
+    if not account:
+        return {"tweets": [], "raw_count": 0, "status": "invalid_account"}
+    rss_url = f"https://rsshub.app/twitter/user/{account}"
+    try:
+        response = requests.get(rss_url, headers=REQUEST_HEADERS, timeout=(10, 30))
+        response.raise_for_status()
+        items = _rsshub_feed_items(response.text)
+        output = []
+        for item in items[:max(limit, 1)]:
+            post_url = normalize_twitter_post_url(item.get("url") or item.get("id") or "", "")
+            ids = twitter_status_ids_from_text(post_url or str(item.get("id") or ""))
+            post_id = sorted(ids)[0] if ids else ""
+            if not post_id:
+                continue
+            if not post_url:
+                post_url = f"https://x.com/{account}/status/{post_id}"
+            raw = str(item.get("content_text") or "").strip()
+            if not raw:
+                continue
+            media_items = extract_media_from_feed_item(item, rss_url)
+            for media_url in item.get("enclosures") or []:
+                add_media_item(media_items, media_url, "video" if is_twitter_video_url(media_url) else "photo")
+            output.append({
+                "post_id": post_id,
+                "post_url": post_url,
+                "author": account,
+                "raw": raw,
+                "pub_date": str(item.get("date_published") or ""),
+                "media_items": media_items[:10],
+            })
+        print(f"  RSSHub @{account}: получено {len(items)} RSS-записей")
+        return {"tweets": sort_twitter_items_newest_first(output), "raw_count": len(items), "status": "ok"}
+    except Exception as exc:
+        print(f"  RSSHub @{account}: ошибка: {exc}")
+        return {"tweets": [], "raw_count": 0, "status": "fetch_error"}
+
+
+def fetch_public_profile_fallbacks(accounts: list, limit: int = 50, source_status: str = "fetch_error") -> dict:
+    """Резерв после FxTwitter: сначала Syndication, затем RSSHub при сбое/пустом ответе."""
+    results = []
+    raw_count = 0
+    syndication_ok = 0
+    rsshub_ok = 0
+    account_successes = 0
+    accounts = accounts or []
+    for account in accounts:
+        syndication = fetch_x_syndication_account_tweets(account, limit=limit)
+        raw_count += int(syndication.get("raw_count") or 0)
+        results.extend(syndication.get("tweets") or [])
+        if syndication.get("status") == "ok" and syndication.get("tweets"):
+            syndication_ok += 1
+            account_successes += 1
+            continue
+
+        rsshub = fetch_rsshub_account_tweets(account, limit=limit)
+        raw_count += int(rsshub.get("raw_count") or 0)
+        results.extend(rsshub.get("tweets") or [])
+        if rsshub.get("status") == "ok":
+            rsshub_ok += 1
+            account_successes += 1
+
+    if account_successes == len(accounts):
+        status = "ok"
+    elif account_successes:
+        status = "partial_error"
+    else:
+        status = source_status
+    print(
+        f"  Публичные резервы: Syndication аккаунтов с данными={syndication_ok}, "
+        f"RSSHub без ошибки={rsshub_ok}, публикаций={raw_count}"
+    )
+    return {"tweets": sort_twitter_items_newest_first(results), "raw_count": raw_count, "status": status}
+
+
 def step3_should_use_nitter_fallback(tweets: list) -> bool:
     if not STEP3_NITTER_FALLBACK:
         return False
@@ -9943,11 +10155,22 @@ def step1_twitter_keywords(published: set) -> set:
             f"аккаунтов, совпало с ключевыми словами {len(tweets)}"
         )
 
-        # Если не удалось прочитать все ленты, используем старую авторизованную
-        # цепочку как резерв. При успешном чтении без совпадений лишний раз
-        # не обращаемся к Scweet.
-        if source_result["status"] != "ok" and SCWEET_AUTH_TOKEN:
-            print("  FxTwitter недоступен полностью или частично — пробуем Scweet")
+        # При ошибке FxTwitter (или пустом совпадении с ключевыми словами)
+        # проверяем публичные профили через Syndication, затем RSSHub.
+        if source_result["status"] != "ok" or not tweets:
+            print("  FxTwitter не дал нужный результат — пробуем X Syndication и RSSHub")
+            public_result = fetch_public_profile_fallbacks(STEP1_ACCOUNTS, limit=STEP1_LIMIT)
+            public_tweets = [
+                tw for tw in public_result.get("tweets") or []
+                if tweet_matches_keywords(tw.get("raw", ""), STEP1_KEYWORDS)
+            ]
+            tweets = merge_twitter_results(tweets, public_tweets)
+        else:
+            public_result = {"status": "ok"}
+
+        # Если бесплатные источники не сработали, сохраняем прежний Scweet fallback.
+        if public_result.get("status") != "ok" and SCWEET_AUTH_TOKEN:
+            print("  FxTwitter, Syndication и RSSHub недоступны — пробуем Scweet")
             scweet_result = fetch_tweets_with_fallback(
                 keywords=STEP1_KEYWORDS,
                 from_accounts=STEP1_ACCOUNTS,
@@ -10210,10 +10433,18 @@ def step3_twitter_accounts(published: set) -> set:
     source_result = fetch_fxtwitter_accounts_tweets(STEP3_ACCOUNTS, limit=scan_limit)
     tweets = source_result["tweets"]
 
-    # Если бесплатный источник недоступен, пробуем старую цепочку авторизации,
-    # только когда секреты Scweet действительно заданы.
-    if source_result["status"] != "ok" and SCWEET_AUTH_TOKEN:
-        print("  FxTwitter недоступен — пробуем авторизованные резервные источники")
+    # Если FxTwitter упал или не дал свежих постов, последовательно пробуем
+    # X Syndication и RSSHub. Они читают публичный профиль без cookies.
+    if source_result["status"] != "ok" or not tweets or step3_should_use_nitter_fallback(tweets):
+        print("  FxTwitter не дал надёжный результат — пробуем X Syndication и RSSHub")
+        public_result = fetch_public_profile_fallbacks(STEP3_ACCOUNTS, limit=scan_limit)
+        tweets = merge_twitter_results(tweets, public_result.get("tweets") or [])
+    else:
+        public_result = {"status": "ok"}
+
+    # Прежние авторизованные способы сохраняются последними в цепочке.
+    if public_result.get("status") != "ok" and SCWEET_AUTH_TOKEN:
+        print("  FxTwitter, Syndication и RSSHub недоступны — пробуем Scweet")
         scweet_result = fetch_tweets_with_fallback(
             keywords=[],
             from_accounts=STEP3_ACCOUNTS,
