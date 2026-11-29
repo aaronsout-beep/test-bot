@@ -8227,65 +8227,121 @@ def _u16len(s: str) -> int:
     return len(s.encode("utf-16-le")) // 2
 
 
-def _html_to_rich_paragraphs(text: str) -> list:
-    """Конвертирует HTML-абзац в список RichBlockParagraph с inline-entities."""
-    blocks = []
-    paragraphs = re.split(r"\n\n+", text.strip())
-    for para in paragraphs:
-        para = para.strip()
-        if not para:
-            continue
-        tag_map = {
-            "b": "bold", "strong": "bold",
-            "i": "italic", "em": "italic",
-            "u": "underline",
-            "s": "strikethrough", "del": "strikethrough",
-            "code": "code", "pre": "pre",
-        }
-        entities = []
-        text_buf = []
-        stack = []
-        src = para.replace("\n", "\n")
-        i = 0
-        while i < len(src):
-            if src[i] == "<":
-                end = src.find(">", i)
-                if end == -1:
-                    text_buf.append(src[i]); i += 1; continue
-                tag_raw = src[i+1:end]; i = end + 1
-                if tag_raw.startswith("/"):
-                    tag_name = tag_raw[1:].strip().lower()
-                    for j in range(len(stack)-1, -1, -1):
-                        if stack[j][1] == tag_name:
-                            start_offset, _, etype, extra = stack.pop(j)
-                            length = _u16len("".join(text_buf)) - start_offset
-                            if length > 0:
-                                ent = {"type": etype, "offset": start_offset, "length": length}
-                                if extra: ent.update(extra)
-                                entities.append(ent)
-                            break
-                else:
-                    parts2 = tag_raw.split(None, 1)
-                    tag_name = parts2[0].lower()
-                    attrs = parts2[1] if len(parts2) > 1 else ""
-                    if tag_name == "a":
-                        href_m = re.search(r'href=["\']([^"\']+)["\']', attrs)
-                        href = href_m.group(1) if href_m else ""
-                        stack.append((_u16len("".join(text_buf)), tag_name, "text_link", {"url": href}))
-                    elif tag_name in tag_map:
-                        stack.append((_u16len("".join(text_buf)), tag_name, tag_map[tag_name], {}))
-            else:
-                if src[i] == "&":
-                    end2 = src.find(";", i)
-                    if end2 != -1:
-                        text_buf.append(__import__("html").unescape(src[i:end2+1]))
-                        i = end2 + 1; continue
-                text_buf.append(src[i]); i += 1
-        plain = "".join(text_buf)
-        block = {"type": "paragraph", "text": {"text": plain}}
-        if entities: block["text"]["entities"] = entities
-        blocks.append(block)
-    return blocks
+# ════════════════════════════════════════════════════════════
+# RICH MESSAGE (Bot API 10.1+): sendRichMessage
+# Формат (см. core.telegram.org/bots/api#sendrichmessage):
+#   sendRichMessage(chat_id, rich_message=InputRichMessage)
+#   InputRichMessage = {"blocks": [InputRichBlock, ...]}  (ровно одно из html/markdown/blocks)
+#   paragraph: {"type":"paragraph","text":RichText}
+#   RichText  = строка | список RichText | {"type":"bold","text":RichText} | {"type":"url","text":...,"url":...}
+#   photo:     {"type":"photo","photo":{"type":"photo","media":<file_id>}}
+#   video:     {"type":"video","video":{"type":"video","media":<file_id>}}
+#   table:     {"type":"table","cells":[[{"text":..,"is_header":true,"align":..,"valign":..}]]}
+# ════════════════════════════════════════════════════════════
+
+from html.parser import HTMLParser
+
+_RICH_INLINE_TAGS = {
+    "b": "bold", "strong": "bold",
+    "i": "italic", "em": "italic",
+    "u": "underline", "ins": "underline",
+    "s": "strikethrough", "strike": "strikethrough", "del": "strikethrough",
+    "code": "code",
+    "tg-spoiler": "spoiler",
+}
+
+# Несколько медиа в один пост — одним коллажем (RICH_USE_COLLAGE=0 — отдельными блоками подряд).
+RICH_USE_COLLAGE = os.environ.get("RICH_USE_COLLAGE", "1").strip() != "0"
+
+
+def _rt_simplify(children: list):
+    """Список inline-узлов → RichText: склеивает соседние строки; пусто → ''."""
+    merged: list = []
+    for ch in children:
+        if isinstance(ch, str):
+            if not ch:
+                continue
+            if merged and isinstance(merged[-1], str):
+                merged[-1] += ch
+                continue
+        merged.append(ch)
+    if not merged:
+        return ""
+    if len(merged) == 1:
+        return merged[0]
+    return merged
+
+
+class _RichInlineParser(HTMLParser):
+    """HTML (b/i/u/s/code/a/tg-spoiler) → вложенный RichText. Прочие теги игнорируются."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root: list = []
+        self.stack: list = []  # (kind, extra, children, tag)
+
+    def _cur(self) -> list:
+        return self.stack[-1][2] if self.stack else self.root
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag == "br":
+            self._cur().append("\n")
+        elif tag == "a":
+            href = (dict(attrs).get("href") or "").strip()
+            self.stack.append(("url", {"url": href} if href else None, [], tag))
+        elif tag in _RICH_INLINE_TAGS:
+            self.stack.append((_RICH_INLINE_TAGS[tag], {}, [], tag))
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        for j in range(len(self.stack) - 1, -1, -1):
+            if self.stack[j][3] == tag:
+                while len(self.stack) > j:
+                    self._close_top()
+                return
+
+    def handle_data(self, data):
+        self._cur().append(data)
+
+    def _close_top(self):
+        kind, extra, children, _ = self.stack.pop()
+        text = _rt_simplify(children)
+        if text == "" or text == []:
+            return
+        if kind == "url" and not extra:
+            self._cur().append(text)  # <a> без href — просто текст
+            return
+        node = {"type": kind, "text": text}
+        if extra:
+            node.update(extra)
+        self._cur().append(node)
+
+    def result(self):
+        while self.stack:
+            self._close_top()
+        return _rt_simplify(self.root)
+
+
+def _inline_to_richtext(fragment: str):
+    p = _RichInlineParser()
+    p.feed(fragment)
+    p.close()
+    return p.result()
+
+
+def _paragraph_block(fragment: str) -> dict | None:
+    fragment = (fragment or "").strip()
+    if not fragment:
+        return None
+    rt = _inline_to_richtext(fragment)
+    if rt == "" or rt == [] or (isinstance(rt, str) and not rt.strip()):
+        return None
+    return {"type": "paragraph", "text": rt}
+
+
+def _plain_from_html(s: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", s or "")).strip()
 
 
 # ── RichBlockTable: детектор и конвертер ─────────────────────────────────────
@@ -8320,15 +8376,18 @@ def _detect_table_block(lines: list) -> tuple:
 
 def _lines_to_rich_table(lines: list, table_type: str) -> dict:
     """
-    Строит RichBlockTable из списка строк.
+    Строит InputRichBlockTable из списка строк.
       ranking → «#» | «Игрок»
       value   → «Игрок» | «Стоимость»
     """
-    def cell(t: str) -> dict:
-        return {"type": "paragraph", "text": {"text": t}}
+    def cell(t: str, header: bool = False) -> dict:
+        c = {"text": t or " ", "align": "left", "valign": "middle"}
+        if header:
+            c["is_header"] = True
+        return c
 
     if table_type == "ranking":
-        row_re = re.compile(r"^(\d[\d\s]{0,5})\s+(.+)$")
+        row_re = re.compile(r"^(\d{1,3})[.)]?\s+(.+)$")
         header = ["#", "Игрок"]
         rows = []
         for line in lines:
@@ -8345,58 +8404,79 @@ def _lines_to_rich_table(lines: list, table_type: str) -> dict:
             m = value_re.match(line.strip())
             rows.append([m.group(1).strip(), m.group(2).strip()] if m else [line.strip(), ""])
 
-    table_rows = [{"type": "row", "is_header": True, "cells": [cell(h) for h in header]}]
+    cells = [[cell(h, True) for h in header]]
     for r in rows:
-        table_rows.append({"type": "row", "cells": [cell(c) for c in r]})
-    return {"type": "table", "rows": table_rows}
+        cells.append([cell(c) for c in r])
+    return {"type": "table", "cells": cells, "is_bordered": True}
 
 
 def _html_to_rich_blocks(text: str) -> list:
     """
-    Конвертирует HTML-текст в список Rich-блоков:
-      - список ranking/value  → RichBlockTable
-      - обычный список        → RichBlockParagraph по строке
-      - прозаический абзац   → RichBlockParagraph с inline-entities
+    HTML поста → список InputRichBlock:
+      <blockquote>…</blockquote> → blockquote (с вложенными paragraph)
+      список ranking/value       → table
+      обычный список             → paragraph на строку
+      прозаический абзац         → paragraph с вложенным RichText (bold/italic/url…)
     """
-    blocks = []
+    blocks: list = []
     list_marker_re = re.compile(r"^[\-•·–]\s+|^\d{1,3}[\s.)\-]")
 
-    for para in re.split(r"\n\n+", text.strip()):
-        para = para.strip()
-        if not para:
-            continue
+    def prose_blocks(chunk: str) -> list:
+        out: list = []
+        for para in re.split(r"\n\s*\n+", chunk.strip()):
+            para = para.strip()
+            if not para:
+                continue
+            lines = [l.strip() for l in para.splitlines() if l.strip()]
+            plain_lines = [_plain_from_html(l) for l in lines]
+            is_list = (
+                len(lines) >= 2
+                and sum(1 for l in plain_lines if list_marker_re.match(l)) >= len(lines) * 0.6
+            )
+            if is_list:
+                clean = [re.sub(r"^[\-•·–]\s+", "", l) for l in plain_lines]
+                is_table, ttype = _detect_table_block(clean)
+                if is_table:
+                    out.append(_lines_to_rich_table(clean, ttype))
+                else:
+                    for line in lines:
+                        b = _paragraph_block(line)
+                        if b:
+                            out.append(b)
+                continue
+            b = _paragraph_block(para)
+            if b:
+                out.append(b)
+        return out
 
-        lines = [l.strip() for l in para.splitlines() if l.strip()]
-
-        # Список: ≥ 2 строк и ≥ 60% с маркером
-        is_list = (
-            len(lines) >= 2
-            and sum(1 for l in lines if list_marker_re.match(l)) >= len(lines) * 0.6
-        )
-
-        if is_list:
-            clean = [re.sub(r"^[\-•·–]\s+", "", l) for l in lines]
-            is_table, ttype = _detect_table_block(clean)
-            if is_table:
-                blocks.append(_lines_to_rich_table(clean, ttype))
-            else:
-                for line in lines:
-                    blocks.append({"type": "paragraph", "text": {"text": line}})
-            continue
-
-        # Прозаический абзац
-        blocks.extend(_html_to_rich_paragraphs(para))
-
+    pos = 0
+    for m in re.finditer(r"<blockquote\b[^>]*>(.*?)</blockquote\s*>", text or "", re.I | re.S):
+        blocks.extend(prose_blocks(text[pos:m.start()]))
+        inner: list = []
+        for para in re.split(r"\n\s*\n+", m.group(1).strip()):
+            b = _paragraph_block(para)
+            if b:
+                inner.append(b)
+        if inner:
+            blocks.append({"type": "blockquote", "blocks": inner})
+        pos = m.end()
+    blocks.extend(prose_blocks((text or "")[pos:]))
     return blocks
+
+
+def _rich_block_summary(blocks: list) -> str:
+    """Короткая диагностика структуры (без file_id) для лога."""
+    from collections import Counter
+    return ", ".join(f"{k}×{v}" for k, v in Counter(b.get("type") for b in blocks).items())
 
 
 def send_rich_message(downloaded: list, full_text: str) -> bool:
     """
     Отправляет пост через sendRichMessage (Bot API 10.1+).
-    Структура: [RichBlockPhoto/Video, ...блоки текста (параграфы + таблицы)]
-    Используется когда текст > CAPTION_LIMIT или явно запрошен.
+    Структура: [медиа-блоки (photo/video или collage), ...текстовые блоки, подпись].
+    Используется, когда текст > CAPTION_LIMIT.
     """
-    content_blocks = []
+    media_blocks = []
 
     for item in downloaded[:TELEGRAM_MEDIA_GROUP_LIMIT]:
         path = item["path"]
@@ -8405,8 +8485,7 @@ def send_rich_message(downloaded: list, full_text: str) -> bool:
             method = "sendVideo" if media_type == "video" else "sendPhoto"
             field  = "video"    if media_type == "video" else "photo"
             # Загружаем во вспомогательный канал, чтобы получить file_id.
-            # ВАЖНО: используем ALERT_CHANNEL_ID, а не CHANNEL_ID —
-            # иначе фото появляются в основном канале до sendRichMessage.
+            # ВАЖНО: ALERT_CHANNEL_ID, а не CHANNEL_ID — иначе медиа появятся в основном канале.
             upload_chat = ALERT_CHANNEL_ID or CHANNEL_ID
             upload_data = {"chat_id": upload_chat, "disable_notification": True}
             upload_files = {}
@@ -8431,10 +8510,9 @@ def send_rich_message(downloaded: list, full_text: str) -> bool:
             if thumb_file:
                 thumb_file.close()
             if not res.get("ok"):
-                print(f"  send_rich_message: не удалось получить file_id для {path.name}")
+                print(f"  send_rich_message: не удалось получить file_id для {path.name}: {res.get('description')}")
                 continue
             msg = res["result"]
-            # Сразу удаляем служебное сообщение из канала загрузки
             upload_msg_id = msg.get("message_id")
             if upload_msg_id:
                 try:
@@ -8446,33 +8524,49 @@ def send_rich_message(downloaded: list, full_text: str) -> bool:
                 except Exception:
                     pass
             if media_type == "video":
-                content_blocks.append({"type": "video", "video": msg["video"]["file_id"]})
+                media_blocks.append({
+                    "type": "video",
+                    "video": {"type": "video", "media": msg["video"]["file_id"]},
+                })
             else:
-                content_blocks.append({"type": "photo", "photo": msg["photo"][-1]["file_id"]})
+                media_blocks.append({
+                    "type": "photo",
+                    "photo": {"type": "photo", "media": msg["photo"][-1]["file_id"]},
+                })
         except Exception as e:
             print(f"  send_rich_message: ошибка загрузки {path.name}: {e}")
 
-    if not content_blocks:
+    if not media_blocks:
         print("  send_rich_message: нет медиа — не отправляем")
         return False
 
-    text_blocks = _html_to_rich_blocks(full_text)
-    content_blocks.extend(text_blocks)
-
-    # Диагностика (без file_id): помогает понять, что именно Telegram счёл пустым.
-    media_kinds = [b.get("type") for b in content_blocks if b.get("type") in ("photo", "video")]
-    print(
-        f"  sendRichMessage: медиа-блоков={len(media_kinds)} ({','.join(media_kinds)}), "
-        f"текстовых блоков={len(text_blocks)}, символов текста={len(full_text or '')}"
-    )
+    # Подпись (#хэштег | ссылка) — как в обычном caption-пути.
+    text_blocks = _html_to_rich_blocks((full_text or "") + (SIGNATURE or ""))
     if not text_blocks:
         print("  sendRichMessage: текстовых блоков нет — отправка пропущена, нужен запасной путь")
         return False
 
-    res = tg("sendRichMessage", {"chat_id": CHANNEL_ID, "content": content_blocks})
+    if len(media_blocks) > 1 and RICH_USE_COLLAGE:
+        lead = [{"type": "collage", "blocks": media_blocks}]
+    else:
+        lead = media_blocks
+    content_blocks = lead + text_blocks
+
+    print(
+        f"  sendRichMessage: медиа={len(media_blocks)}, блоки: {_rich_block_summary(content_blocks)}, "
+        f"символов текста={len(full_text or '')}"
+    )
+
+    res = tg("sendRichMessage", {
+        "chat_id": CHANNEL_ID,
+        "rich_message": {"blocks": content_blocks},
+    })
     if not res.get("ok", False):
         print(f"  sendRichMessage не удался: {res.get('description', res)}")
+        if RICH_USE_COLLAGE and len(media_blocks) > 1 and "collage" in str(res.get("description", "")).lower():
+            print("  Подсказка: задайте RICH_USE_COLLAGE=0 — медиа пойдут отдельными блоками")
     return res.get("ok", False)
+
 
 
 def _split_text_for_messages(text: str, limit: int = MSG_LIMIT) -> list:
