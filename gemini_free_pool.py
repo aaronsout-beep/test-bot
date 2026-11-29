@@ -204,7 +204,12 @@ class GeminiFreePool:
         state_file: str = "gemini_quota_state.json",
         base_url: str = "https://generativelanguage.googleapis.com/v1beta",
         quota=None,
+        max_network_keys: int = 4,
+        max_server_error_keys: int = 3,
     ):
+        # Сколько РАЗНЫХ ключей пробуем подряд: при таймауте/обрыве связи и при 5xx.
+        self.max_network_keys = max_network_keys
+        self.max_server_error_keys = max_server_error_keys
         self.keys = list(keys)
         self.model = model
         self.base_url = base_url.rstrip("/")
@@ -227,70 +232,132 @@ class GeminiFreePool:
         timeout: int,
         json_mode: bool = False,
         model: str | None = None,
+        models: list[str] | None = None,
     ):
         """Возвращает (текст, номер_ключа_с_1, usageMetadata).
+
+        usageMetadata дополнен полем "_model" — имя модели, которая реально ответила.
+
+        Схема попыток. models — цепочка моделей (по умолчанию [model или self.model]).
+        Для КАЖДОЙ модели по очереди запрос идёт по разным ключам пула:
+          - таймаут / обрыв соединения — до max_network_keys разных ключей (по умолчанию 4);
+          - HTTP 500/502/503/504      — до max_server_error_keys разных ключей (по умолчанию 3);
+          - HTTP 404 (нет такой модели) — сразу к следующей модели.
+        Как только лимит попыток исчерпан, цепочка повторяется со следующей моделью,
+        причём ключи снова доступны с первого (список «уже пробовали» сбрасывается).
+        Если не ответила ни одна модель — исключение последней ошибки (requests.*),
+        и вызывающий код идёт к другим сервисам.
 
         GeminiPoolExhausted — нет ни одного проекта с запасом по лимитам
         (или недоступен координатор). requests.* — прочие ошибки (не квота).
         """
+        chain: list[str] = []
+        for m in (models or [model or self.model]):
+            if m and m not in chain:
+                chain.append(m)
+        if not chain:
+            chain = [self.model]
+
         # TPM у Google — по ВХОДНЫМ токенам. Оценка ~2.5 символа/токен
         # (ru/en), затем заменяется реальным promptTokenCount.
         est = int(len(prompt) / 2.5)
-        tried: set[int] = set()
-        server_errors = 0
+        last_exc: Exception | None = None
 
-        while True:
-            slot = self.quota.reserve(est, tried)
-            if slot is None:
-                raise GeminiPoolExhausted(
-                    f"лимиты Free tier исчерпаны на всех проектах ({len(self.keys)})"
-                )
-            idx, handle = slot
-            if idx >= len(self.keys):
-                raise GeminiPoolExhausted("в координаторе больше слотов, чем ключей у бота")
-            tried.add(idx)
-            selected_model = model or self.model
-            cfg = {"maxOutputTokens": max_output_tokens}
-            if not selected_model.startswith("gemini-3.8"):
-                cfg.update({"temperature": 0, "candidateCount": 1})
-            if json_mode:
-                cfg["responseMimeType"] = "application/json"
-            payload = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": cfg}
-            try:
-                r = self._post(self.keys[idx], payload, timeout, model=model)
-            except requests.RequestException:
-                self.quota.report(idx, handle, est, None, "error")
-                raise
+        for mi, selected_model in enumerate(chain):
+            tried: set[int] = set()
+            server_errors = 0
+            network_errors = 0
+            model_failed = False
 
-            if r.status_code == 429:
-                body = r.text or ""
-                if re.search(r"PerDay|per day|daily", body, re.I):
-                    print(f"  Gemini Free #{idx + 1}: дневной лимит (429) — проект отключён до конца суток")
-                    self.quota.report(idx, handle, est, None, "429_day")
-                else:
-                    m = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', body)
-                    delay = float(m.group(1)) if m else 63
-                    print(f"  Gemini Free #{idx + 1}: лимит в минуту (429) — пауза ~{int(delay)} с")
-                    self.quota.report(idx, handle, est, None, "429_min", delay)
-                continue
-            if r.status_code in (401, 403):
-                print(f"  Gemini Free #{idx + 1}: ключ отклонён (HTTP {r.status_code})")
-                self.quota.report(idx, handle, est, None, "auth")
-                continue
-            if r.status_code in (500, 502, 503, 504):
-                self.quota.report(idx, handle, est, None, "error")
-                server_errors += 1
-                print(f"  Gemini Free #{idx + 1}: HTTP {r.status_code}")
-                if server_errors >= 2:
-                    r.raise_for_status()
-                continue
-            if r.status_code >= 400:
-                self.quota.report(idx, handle, est, None, "error")
-            r.raise_for_status()
+            while not model_failed:
+                slot = self.quota.reserve(est, tried)
+                if slot is None:
+                    if tried:
+                        # по этой модели все доступные ключи уже пробовали — следующая модель
+                        model_failed = True
+                        break
+                    raise GeminiPoolExhausted(
+                        f"лимиты Free tier исчерпаны на всех проектах ({len(self.keys)})"
+                    )
+                idx, handle = slot
+                if idx >= len(self.keys):
+                    raise GeminiPoolExhausted("в координаторе больше слотов, чем ключей у бота")
+                tried.add(idx)
+                cfg = {"maxOutputTokens": max_output_tokens}
+                if not selected_model.startswith("gemini-3.8"):
+                    cfg.update({"temperature": 0, "candidateCount": 1})
+                if json_mode:
+                    cfg["responseMimeType"] = "application/json"
+                payload = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": cfg}
+                try:
+                    r = self._post(self.keys[idx], payload, timeout, model=selected_model)
+                except (requests.Timeout, requests.ConnectionError) as e:
+                    # Таймаут/обрыв: проект мог просто тормозить — пробуем следующий ключ.
+                    self.quota.report(idx, handle, est, None, "error")
+                    network_errors += 1
+                    last_exc = e
+                    kind = "таймаут" if isinstance(e, requests.Timeout) else "ошибка соединения"
+                    print(f"  Gemini Free #{idx + 1} [{selected_model}]: {kind} "
+                          f"({network_errors}/{self.max_network_keys})")
+                    if network_errors >= self.max_network_keys:
+                        model_failed = True
+                    continue
+                except requests.RequestException:
+                    self.quota.report(idx, handle, est, None, "error")
+                    raise
 
-            data = r.json()
-            usage = data.get("usageMetadata") or {}
-            self.quota.report(idx, handle, est, usage.get("promptTokenCount"), "ok")
-            parts = data["candidates"][0]["content"].get("parts", [])
-            text = "\n".join(p.get("text", "") for p in parts).strip()
-            return text, idx + 1, usage
+                if r.status_code == 429:
+                    body = r.text or ""
+                    if re.search(r"PerDay|per day|daily", body, re.I):
+                        print(f"  Gemini Free #{idx + 1}: дневной лимит (429) — проект отключён до конца суток")
+                        self.quota.report(idx, handle, est, None, "429_day")
+                    else:
+                        m = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', body)
+                        delay = float(m.group(1)) if m else 63
+                        print(f"  Gemini Free #{idx + 1}: лимит в минуту (429) — пауза ~{int(delay)} с")
+                        self.quota.report(idx, handle, est, None, "429_min", delay)
+                    continue
+                if r.status_code in (401, 403):
+                    print(f"  Gemini Free #{idx + 1}: ключ отклонён (HTTP {r.status_code})")
+                    self.quota.report(idx, handle, est, None, "auth")
+                    continue
+                if r.status_code in (500, 502, 503, 504):
+                    self.quota.report(idx, handle, est, None, "error")
+                    server_errors += 1
+                    print(f"  Gemini Free #{idx + 1} [{selected_model}]: HTTP {r.status_code} "
+                          f"({server_errors}/{self.max_server_error_keys})")
+                    try:
+                        r.raise_for_status()
+                    except requests.HTTPError as e:
+                        last_exc = e
+                    if server_errors >= self.max_server_error_keys:
+                        model_failed = True
+                    continue
+                if r.status_code == 404:
+                    # модели нет/недоступна для проекта — повторять на других ключах смысла нет
+                    self.quota.report(idx, handle, est, None, "error")
+                    print(f"  Gemini Free #{idx + 1}: модель {selected_model} недоступна (HTTP 404)")
+                    try:
+                        r.raise_for_status()
+                    except requests.HTTPError as e:
+                        last_exc = e
+                    model_failed = True
+                    continue
+                if r.status_code >= 400:
+                    self.quota.report(idx, handle, est, None, "error")
+                r.raise_for_status()
+
+                data = r.json()
+                usage = dict(data.get("usageMetadata") or {})
+                self.quota.report(idx, handle, est, usage.get("promptTokenCount"), "ok")
+                usage["_model"] = selected_model
+                parts = data["candidates"][0]["content"].get("parts", [])
+                text = "\n".join(p.get("text", "") for p in parts).strip()
+                return text, idx + 1, usage
+
+            if mi + 1 < len(chain):
+                print(f"  Gemini Free: {selected_model} не ответила — переходим к {chain[mi + 1]}")
+
+        if last_exc is not None:
+            raise last_exc
+        raise GeminiPoolExhausted("ни одна модель пула не ответила")
