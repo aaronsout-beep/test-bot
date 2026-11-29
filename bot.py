@@ -258,6 +258,7 @@ def log_translation_case(
     post_id: str = "",
     url: str = "",
     translated_text: str = "",
+    pipeline_log: str = "",
     glossary_text: str = "",
     glossary_model: str = "",
     style_text: str = "",
@@ -330,6 +331,9 @@ def log_translation_case(
                     "style_model": style_model or "",
                     "raw_style_response": (raw_style_response or "")[:2000],
                     "layout_model": layout_model or "",
+                    # Все действия по посту одной строкой, с номером ключа пула:
+                    # «Проверка дублей: … | Перевод: … | Глоссарий: … | Стиль: … | Вёрстка: …»
+                    "pipeline_log": pipeline_log or "",
                     "result_text": (result_text or "")[:2000],
                 }],
             },
@@ -358,6 +362,10 @@ def log_translation_case(
 # ─────────────────────────────────────────────────────────────────────────
 _translation_trace: dict | None = None
 
+# Заметки этапов, которые выполняются ДО открытия трейса (проверка дублей идёт
+# раньше перевода). _trace_start() забирает их в трейс нового поста.
+_pre_trace_notes: dict = {}
+
 
 def _trace_start(original_text: str) -> None:
     """Открывает трейс для нового поста — вызывается в начале перевода."""
@@ -381,7 +389,10 @@ def _trace_start(original_text: str) -> None:
         # именно это модель должна научиться возвращать на вход glossary_text.
         "raw_style_response": "",
         "layout_model": "",
+        # Проверка дублей (выполняется до перевода — берём из буфера).
+        "duplicate_model": _pre_trace_notes.get("duplicate_model", ""),
     }
+    _pre_trace_notes.clear()
 
 
 def _trace_note(field: str, value: str) -> None:
@@ -410,6 +421,22 @@ def _trace_clear() -> None:
     _translation_trace = None
 
 
+def _build_pipeline_log(trace: dict) -> str:
+    """Одна строка со всеми действиями над постом (какая модель / какой ключ пула)."""
+    parts = []
+    for title, key in (
+        ("Проверка дублей", "duplicate_model"),
+        ("Перевод", "service"),
+        ("Глоссарий", "glossary_model"),
+        ("Стиль", "style_model"),
+        ("Вёрстка", "layout_model"),
+    ):
+        value = (trace.get(key) or "").strip()
+        if value:
+            parts.append(f"{title}: {value}")
+    return " | ".join(parts)
+
+
 def _trace_finalize_and_log(result_text: str | None, post_id: str = "", url: str = "") -> None:
     """Закрывает трейс и отправляет в лог одну строку со всеми накопленными
     этапами (перевод + глоссарий + стиль + вёрстка)."""
@@ -418,6 +445,9 @@ def _trace_finalize_and_log(result_text: str | None, post_id: str = "", url: str
     _translation_trace = None
     if trace is None:
         return
+    pipeline_text = _build_pipeline_log(trace)
+    if pipeline_text:
+        print(f"  Пайплайн поста → {pipeline_text}")
     log_translation_case(
         trace["original_text"],
         result_text,
@@ -432,6 +462,7 @@ def _trace_finalize_and_log(result_text: str | None, post_id: str = "", url: str
         style_model=trace.get("style_model", ""),
         raw_style_response=trace.get("raw_style_response", ""),
         layout_model=trace.get("layout_model", ""),
+        pipeline_log=_build_pipeline_log(trace),
     )
 
 
@@ -1610,13 +1641,21 @@ def openrouter_semantic_duplicate(text: str, candidates: list) -> bool:
     )
 
     data = None
+    dup_label = ""
     if free_available:
-        free_text = gemini_free_text(prompt, 120, 18, "duplicate_check", json_mode=True)
+        free_used: list[str] = []
+        free_text = gemini_free_text(
+            prompt, 120, 18, "duplicate_check", json_mode=True, used_model_out=free_used,
+        )
         if free_text is not None:
             data = _parse_duplicate_check_json(free_text)
+            if data is not None and free_used:
+                dup_label = free_used[0]
     if data is None and qwen_available:
         try:
             data = _qwen_semantic_duplicate_check(prompt)
+            if data is not None:
+                dup_label = "Qwen3 (Yandex)"
         except requests.HTTPError as e:
             status = e.response.status_code if e.response is not None else "?"
             body_snippet = _http_error_body_snippet(e)
@@ -1630,6 +1669,8 @@ def openrouter_semantic_duplicate(text: str, candidates: list) -> bool:
     if data is None and gemini_available:
         try:
             data = _gemini_semantic_duplicate_check(prompt)
+            if data is not None:
+                dup_label = "Gemini"
         except requests.HTTPError as e:
             status = e.response.status_code if e.response is not None else "?"
             print(f"  Gemini проверка дублей недоступна: HTTP {status} — пробуем OpenRouter")
@@ -1639,12 +1680,18 @@ def openrouter_semantic_duplicate(text: str, candidates: list) -> bool:
     if data is None and openrouter_available:
         try:
             data = _openrouter_semantic_duplicate_check(prompt)
+            if data is not None:
+                dup_label = "OpenRouter"
         except Exception as e:
             print(f"  AI-проверка дублей недоступна (Qwen3, Gemini и OpenRouter): {e}")
             return False
 
     if not data:
         return False
+    if dup_label:
+        verdict = "дубль" if data.get("duplicate") is True else "не дубль"
+        _pre_trace_notes["duplicate_model"] = f"{dup_label} ({verdict})"
+        print(f"  Проверка дублей: {dup_label} → {verdict}")
     if data.get("duplicate") is True:
         print(f"  AI-дубль по смыслу: {data.get('reason', '')}")
         return True
@@ -1700,6 +1747,7 @@ def is_semantic_duplicate(
     Оба параметра нужны, чтобы для отдельных источников (например, узкоспециализированного
     аккаунта на Шаге 3) можно было существенно смягчить проверку, не трогая остальные шаги.
     """
+    _pre_trace_notes.clear()  # заметки о проверке дублей относятся только к этому посту
     if word_count(text) < 6:
         return False
 
@@ -3881,6 +3929,13 @@ _gemini_free_pool: GeminiFreePool | None = None
 _gemini_free_pool_init = False
 
 
+def gemini_pool_label(model: str, key_no: int) -> str:
+    """Подпись модели из пула в логах: «Gemini (gemini-3.8-flash) - 3».
+    Число после « - » — порядковый номер ключа в пуле (1 = первый ключ).
+    Платный Gemini (GEMINI_API_KEY) подписывается без номера: «Gemini (модель)»."""
+    return f"Gemini ({model}) - {key_no}"
+
+
 def _get_gemini_free_pool() -> GeminiFreePool | None:
     global _gemini_free_pool, _gemini_free_pool_init
     if not _gemini_free_pool_init:
@@ -3929,7 +3984,7 @@ def translate_gemini_free(text: str, errors: list | None = None) -> str | None:
             "translate", GEMINI_TEXT_MODEL, "gemini",
             usage.get("promptTokenCount"), usage.get("candidatesTokenCount"),
         )
-        model_label = f"Gemini Free #{key_no} ({GEMINI_TEXT_MODEL})"
+        model_label = gemini_pool_label(GEMINI_TEXT_MODEL, key_no)
         result = parse_gemini_editor_response(result)
         if not result:
             raise ValueError("Пустой ответ от Gemini Free")
@@ -3939,7 +3994,7 @@ def translate_gemini_free(text: str, errors: list | None = None) -> str | None:
             log_translation_case(text, result, service=model_label, status="refusal")
             raise ValueError("Gemini Free вернул отказ-boilerplate вместо перевода")
         _set_last_translation_service(model_label)
-        print(f"  ✓ Gemini Free #{key_no}: перевод выполнен")
+        print(f"  ✓ {model_label}: перевод выполнен")
         return result
     except GeminiPoolExhausted as e:
         print(f"  Gemini Free: {e} — переходим к следующим моделям")
@@ -4003,9 +4058,10 @@ def gemini_free_text(
     )
     if not text:
         return None
-    print(f"  ✓ Gemini Free #{key_no}: {operation}")
+    pool_label = gemini_pool_label(selected_model, key_no)
+    print(f"  ✓ {pool_label}: {operation}")
     if used_model_out is not None:
-        used_model_out.append(f"Gemini Free #{key_no} ({selected_model})")
+        used_model_out.append(pool_label)
     return text
 
 
@@ -6191,6 +6247,13 @@ def list_heading_blank_line_preserved(original: str, candidate: str) -> bool:
     return True
 
 
+def _heading_key(text: str) -> str:
+    """Ключ для сравнения заголовков: без эмодзи, лишних пробелов и регистра."""
+    cleaned = _EMOJI_PATTERN.sub("", text or "")
+    cleaned = cleaned.replace("\ufe0f", "").replace("\u200d", "")
+    return re.sub(r"\s+", " ", cleaned).strip().casefold()
+
+
 def protected_formatting_preserved(original: str, candidate: str) -> bool:
     if not guillemets_preserved(original, candidate):
         return False
@@ -6216,14 +6279,16 @@ def protected_formatting_preserved(original: str, candidate: str) -> bool:
             continue
         original_headings.append(heading)
 
-    for heading in original_headings:
-        pattern = (
-            r"<b>\s*"
-            + re.escape(html.escape(heading, quote=False))
-            + r"\s*</b>:\s*\n"
-        )
-        if not re.search(pattern, candidate or "", flags=re.I):
-            return False
+    if original_headings:
+        # Сравниваем заголовки БЕЗ эмодзи: AI-вёрстка вправе убрать лишний эмодзи
+        # (например «Жозе Моуринью🗣️» -> «Жозе Моуринью»), это не потеря форматирования.
+        candidate_headings = {
+            _heading_key(plain_layout_text(m.group(1)))
+            for m in re.finditer(r"<b>(.*?)</b>:\s*\n", candidate or "", flags=re.I | re.S)
+        }
+        for heading in original_headings:
+            if _heading_key(heading) not in candidate_headings:
+                return False
 
     return True
 
@@ -6570,9 +6635,12 @@ def ai_layout_text(prompt: str) -> str:
     global _last_ai_layout_model
     last_exc: Exception | None = None
 
-    free_result = gemini_free_text(prompt, 1400, LAYOUT_AI_TIMEOUT, "layout")
+    free_used: list[str] = []
+    free_result = gemini_free_text(
+        prompt, 1400, LAYOUT_AI_TIMEOUT, "layout", used_model_out=free_used,
+    )
     if free_result is not None:
-        _last_ai_layout_model = f"Gemini Free ({GEMINI_FREE_MODEL})"
+        _last_ai_layout_model = free_used[0] if free_used else f"Gemini Free ({GEMINI_FREE_MODEL})"
         return free_result
 
     if YANDEX_API_KEY and YANDEX_FOLDER_ID and LAYOUT_AI_QWEN_MODEL:
@@ -6619,8 +6687,7 @@ def ai_check_telegram_layout(full_text: str) -> str:
     rag_changed = rag_candidate != pre_rag_text
     if rag_changed:
         locally_repaired = normalize_posting_text(rag_candidate)
-        # Записываем в лог перевода, какая модель поправила вёрстку через RAG.
-        _trace_append("layout_model", f"RAG-верстка: {_last_rag_layout_model or FORMAT_RAG_MODEL} (правки применены)")
+        # Запись в лог перевода о RAG-вёрстке делает сам rag_check_telegram_layout().
 
     qwen_available = LAYOUT_AI_ENABLED and bool(YANDEX_API_KEY and YANDEX_FOLDER_ID and LAYOUT_AI_QWEN_MODEL)
     gemini_available = LAYOUT_AI_ENABLED and bool(GEMINI_API_KEY and LAYOUT_AI_MODEL)
@@ -6690,6 +6757,7 @@ def ai_check_telegram_layout(full_text: str) -> str:
 
     try:
         content = ai_layout_text(prompt)
+        ai_label = _last_ai_layout_model or "Qwen3"
         candidate_raw = parse_layout_ai_response(content)
         candidate = sanitize_telegram_layout_html(candidate_raw)
         candidate = normalize_posting_text(candidate)
@@ -6698,6 +6766,7 @@ def ai_check_telegram_layout(full_text: str) -> str:
             return safe_html_layout_fixes(locally_repaired)
         if not telegram_html_tags_balanced(candidate):
             print("  AI-верстка отклонена: HTML-теги не сбалансированы")
+            _trace_append("layout_model", f"AI-верстка: {ai_label} (правки отклонены валидатором: HTML-теги)")
             save_hard_case(
                 stage="ai_layout",
                 reason="unbalanced_html_tags",
@@ -6707,6 +6776,7 @@ def ai_check_telegram_layout(full_text: str) -> str:
             return safe_html_layout_fixes(locally_repaired)
         if not protected_formatting_preserved(locally_repaired, candidate):
             print("  AI-верстка отклонена: удалены обязательные quote/переносы")
+            _trace_append("layout_model", f"AI-верстка: {ai_label} (правки отклонены валидатором: quote/переносы)")
             save_hard_case(
                 stage="ai_layout",
                 reason="protected_formatting_lost",
@@ -6722,6 +6792,7 @@ def ai_check_telegram_layout(full_text: str) -> str:
             return safe_html_layout_fixes(locally_repaired)
         if not content_preserved(locally_repaired, candidate):
             print("  AI-верстка отклонена: текст изменился слишком сильно")
+            _trace_append("layout_model", f"AI-верстка: {ai_label} (правки отклонены валидатором: текст изменился)")
             save_hard_case(
                 stage="ai_layout",
                 reason="content_changed_too_much",
@@ -6732,6 +6803,7 @@ def ai_check_telegram_layout(full_text: str) -> str:
         # Double-check: if local repair has interview answers (blockquotes) but AI removed them — revert.
         if "<blockquote>" in locally_repaired and "<blockquote>" not in candidate:
             print("  AI-верстка отклонена: потеряно blockquote после спикера")
+            _trace_append("layout_model", f"AI-верстка: {ai_label} (правки отклонены валидатором: потерян blockquote)")
             save_hard_case(
                 stage="ai_layout",
                 reason="lost_blockquote_after_speaker",
@@ -6745,12 +6817,14 @@ def ai_check_telegram_layout(full_text: str) -> str:
             # locally_repaired — текст до AI-проверки (bad), candidate — после (good).
             # Тег определяем автоматически по структуре текста.
             _save_layout_candidate(bad=locally_repaired, good=candidate, source="qwen")
-            _trace_append("layout_model", f"AI-верстка: {_last_ai_layout_model or 'Qwen3'} (правки применены)")
+            _trace_append("layout_model", f"AI-верстка: {ai_label} (правки применены)")
         else:
             print("  AI-верстка проверена")
+            _trace_append("layout_model", f"AI-верстка: {ai_label} (правок не потребовалось)")
         return safe_html_layout_fixes(candidate)
     except Exception as e:
         print(f"  AI-проверка верстки недоступна (Qwen3, Gemini и OpenRouter): {e}")
+        _trace_append("layout_model", "AI-верстка: все модели недоступны")
         # При полном провале обеих моделей возвращаем locally_repaired.
         # Если local_layout_repair добавил лишние blockquote (ложный спикер),
         # откатываемся к оригиналу до local_layout_repair.
@@ -6764,6 +6838,9 @@ def ai_check_telegram_layout(full_text: str) -> str:
 # rag_check_telegram_layout() — только для лога перевода (см.
 # _trace_append("layout_model", ...) в ai_check_telegram_layout()).
 _last_rag_layout_model: str = ""
+# Подпись бесплатного пула, реально ответившего на шаге RAG-вёрстки
+# («Gemini (модель) - N»); ставится в _layout_check_gemini_free_step().
+_rag_gemini_free_label: str = ""
 
 
 def _layout_check_yandex_single_model(
@@ -6832,7 +6909,13 @@ def _layout_check_yandex_step(model_to_use: str, model_label: str):
 
 def _layout_check_gemini_free_step(prompt: str, errors: list | None = None) -> dict | None:
     """Первый шаг цепочки RAG-проверки вёрстки — бесплатный пул Gemini."""
-    text = gemini_free_text(prompt, 1400, LAYOUT_AI_TIMEOUT, "rag_layout", json_mode=True)
+    global _rag_gemini_free_label
+    used: list[str] = []
+    text = gemini_free_text(
+        prompt, 1400, LAYOUT_AI_TIMEOUT, "rag_layout", json_mode=True, used_model_out=used,
+    )
+    if used:
+        _rag_gemini_free_label = used[0]
     if text is None:
         if errors is not None:
             errors.append("Gemini Free: недоступен или лимиты исчерпаны")
@@ -6890,7 +6973,8 @@ def rag_check_telegram_layout(text: str) -> tuple[str, str | None]:
     использует дообученную модель как основную. Теперь дообученная модель
     пробуется первой и несколько раз подряд, как и в переводе.
     """
-    global _last_rag_layout_model
+    global _last_rag_layout_model, _rag_gemini_free_label
+    _last_rag_layout_model = ""  # не тащим подпись от предыдущего поста
     if not FORMAT_RAG_ENABLED:
         return text, None
     if FORMAT_RAG_ONLY_WHEN_NEEDED and not _layout_needs_ai_review(text):
@@ -6924,9 +7008,10 @@ def rag_check_telegram_layout(text: str) -> tuple[str, str | None]:
     result: dict | None = None
     used_label = ""
     for name, fn in steps:
+        _rag_gemini_free_label = ""
         result = fn(prompt, errors=errors)
         if result:
-            used_label = name
+            used_label = _rag_gemini_free_label if (name.startswith("Gemini Free") and _rag_gemini_free_label) else name
             break
         print(f"  {name}: верстка не удалась — пробуем следующий сервис...")
 
@@ -6934,6 +7019,7 @@ def rag_check_telegram_layout(text: str) -> tuple[str, str | None]:
 
     if not result:
         print("  RAG-проверка верстки недоступна: неверный ответ модели")
+        _trace_append("layout_model", "RAG-верстка: ни одна модель не ответила")
         save_hard_case(
             stage="rag_layout",
             reason="invalid_json_or_empty_result",
@@ -6958,6 +7044,7 @@ def rag_check_telegram_layout(text: str) -> tuple[str, str | None]:
     def _log_rag_rejection(reason_label: str, reason_key: str) -> None:
         """Логирует отклонение RAG с diff'ом и сохраняет в hard_cases."""
         print(f"  RAG-верстка отклонена: {reason_label}")
+        _trace_append("layout_model", f"RAG-верстка: {used_label} (правки отклонены валидатором: {reason_label})")
         _log_layout_diff(original=text, candidate=fixed_text, label="RAG")
         save_hard_case(
             stage="rag_layout",
@@ -6977,10 +7064,12 @@ def rag_check_telegram_layout(text: str) -> tuple[str, str | None]:
         return text, "content_changed_too_much"
 
     if fixed_text != text:
-        print(f"  RAG-верстка поправлена (примеров: {len(selected)})")
+        print(f"  RAG-верстка поправлена через {used_label} (примеров: {len(selected)})")
         _save_layout_candidate(bad=text, good=fixed_text, source="rag")
+        _trace_append("layout_model", f"RAG-верстка: {used_label} (правки применены)")
     else:
-        print(f"  RAG-верстка проверена (примеров: {len(selected)})")
+        print(f"  RAG-верстка проверена через {used_label} (примеров: {len(selected)})")
+        _trace_append("layout_model", f"RAG-верстка: {used_label} (правок не потребовалось)")
     return fixed_text, None
 
 
@@ -8133,6 +8222,11 @@ def send_media_group(downloaded: list, caption: str) -> bool:
 
 
 
+def _u16len(s: str) -> int:
+    """Длина в UTF-16 code units — так Telegram считает offset/length у entities."""
+    return len(s.encode("utf-16-le")) // 2
+
+
 def _html_to_rich_paragraphs(text: str) -> list:
     """Конвертирует HTML-абзац в список RichBlockParagraph с inline-entities."""
     blocks = []
@@ -8162,9 +8256,9 @@ def _html_to_rich_paragraphs(text: str) -> list:
                 if tag_raw.startswith("/"):
                     tag_name = tag_raw[1:].strip().lower()
                     for j in range(len(stack)-1, -1, -1):
-                        if stack[j][0] == tag_name:
+                        if stack[j][1] == tag_name:
                             start_offset, _, etype, extra = stack.pop(j)
-                            length = len("".join(text_buf)) - start_offset
+                            length = _u16len("".join(text_buf)) - start_offset
                             if length > 0:
                                 ent = {"type": etype, "offset": start_offset, "length": length}
                                 if extra: ent.update(extra)
@@ -8177,9 +8271,9 @@ def _html_to_rich_paragraphs(text: str) -> list:
                     if tag_name == "a":
                         href_m = re.search(r'href=["\']([^"\']+)["\']', attrs)
                         href = href_m.group(1) if href_m else ""
-                        stack.append((len("".join(text_buf)), tag_name, "text_link", {"url": href}))
+                        stack.append((_u16len("".join(text_buf)), tag_name, "text_link", {"url": href}))
                     elif tag_name in tag_map:
-                        stack.append((len("".join(text_buf)), tag_name, tag_map[tag_name], {}))
+                        stack.append((_u16len("".join(text_buf)), tag_name, tag_map[tag_name], {}))
             else:
                 if src[i] == "&":
                     end2 = src.find(";", i)
@@ -8362,10 +8456,65 @@ def send_rich_message(downloaded: list, full_text: str) -> bool:
         print("  send_rich_message: нет медиа — не отправляем")
         return False
 
-    content_blocks.extend(_html_to_rich_blocks(full_text))
+    text_blocks = _html_to_rich_blocks(full_text)
+    content_blocks.extend(text_blocks)
+
+    # Диагностика (без file_id): помогает понять, что именно Telegram счёл пустым.
+    media_kinds = [b.get("type") for b in content_blocks if b.get("type") in ("photo", "video")]
+    print(
+        f"  sendRichMessage: медиа-блоков={len(media_kinds)} ({','.join(media_kinds)}), "
+        f"текстовых блоков={len(text_blocks)}, символов текста={len(full_text or '')}"
+    )
+    if not text_blocks:
+        print("  sendRichMessage: текстовых блоков нет — отправка пропущена, нужен запасной путь")
+        return False
 
     res = tg("sendRichMessage", {"chat_id": CHANNEL_ID, "content": content_blocks})
+    if not res.get("ok", False):
+        print(f"  sendRichMessage не удался: {res.get('description', res)}")
     return res.get("ok", False)
+
+
+def _split_text_for_messages(text: str, limit: int = MSG_LIMIT) -> list:
+    """Режет длинный HTML-текст на куски <= limit по абзацам, не ломая теги."""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return [text] if text else []
+    chunks, cur = [], ""
+    for para in re.split(r"\n\n+", text):
+        candidate = (cur + "\n\n" + para) if cur else para
+        if len(candidate) <= limit:
+            cur = candidate
+            continue
+        if cur:
+            chunks.append(cur)
+        cur = para
+        while len(cur) > limit:  # абзац сам длиннее лимита — режем по строке/пробелу
+            cut = max(cur.rfind("\n", 0, limit), cur.rfind(" ", 0, limit))
+            if cut < 1:
+                cut = limit
+            chunks.append(cur[:cut].strip())
+            cur = cur[cut:].strip()
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def send_text_overflow(text: str) -> bool:
+    """Отправляет остаток текста обычными сообщениями (запасной путь без Rich)."""
+    ok_all = True
+    for chunk in _split_text_for_messages(text):
+        res = tg("sendMessage", {
+            "chat_id": CHANNEL_ID,
+            "text": chunk,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        })
+        if not res.get("ok", False):
+            ok_all = False
+            break
+        time.sleep(1)
+    return ok_all
 
 def send_to_telegram(
     media_items: list,
@@ -8469,12 +8618,19 @@ def send_to_telegram(
     caption, overflow = split_caption(final_text, True)
 
     sent_ok = True
+    rich_fallback = False
 
     if overflow:
         # Текст не влезает в caption — отправляем одним постом через sendRichMessage
         print("  Текст длинный — отправляем через sendRichMessage")
         sent_ok = send_rich_message(downloaded, final_text)
-    else:
+        if not sent_ok:
+            # Rich ничего в канал не опубликовал (медиа грузились в служебный канал и
+            # удалялись), поэтому дубля не будет: публикуем медиа с подписью + остаток текстом.
+            print("  sendRichMessage не прошёл — запасной путь: медиа с подписью + остаток текстом")
+            rich_fallback = True
+    if (not overflow) or rich_fallback:
+        sent_ok = True
         # Обычный путь
         chunks = _chunk_media_for_group(downloaded)
         # Подпись без хэштега для последующих групп — они не первые в посте,
@@ -8495,6 +8651,9 @@ def send_to_telegram(
                 break
             if chunk_index < len(chunks) - 1:
                 time.sleep(1.5)
+        if rich_fallback and sent_ok and overflow:
+            if not send_text_overflow(overflow):
+                print("  Запасной путь: остаток текста не отправился (медиа с подписью уже опубликованы)")
 
     if sent_ok:
         crosspost_after_telegram(final_text, downloaded=downloaded)
