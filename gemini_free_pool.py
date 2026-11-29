@@ -210,16 +210,24 @@ class GeminiFreePool:
         self.base_url = base_url.rstrip("/")
         self.quota = quota or LocalQuota(len(self.keys), rpm, tpm, rpd, safety, state_file)
 
-    def _post(self, key: str, payload: dict, timeout: int):
+    def _post(self, key: str, payload: dict, timeout: int, model: str | None = None):
         # Ключ — в заголовке, а не в query: иначе он попадает в текст HTTPError/логи.
+        selected_model = model or self.model
         return requests.post(
-            f"{self.base_url}/models/{self.model}:generateContent",
+            f"{self.base_url}/models/{selected_model}:generateContent",
             headers={"Content-Type": "application/json", "x-goog-api-key": key},
             json=payload,
             timeout=timeout,
         )
 
-    def generate(self, prompt: str, max_output_tokens: int, timeout: int, json_mode: bool = False):
+    def generate(
+        self,
+        prompt: str,
+        max_output_tokens: int,
+        timeout: int,
+        json_mode: bool = False,
+        model: str | None = None,
+    ):
         """Возвращает (текст, номер_ключа_с_1, usageMetadata).
 
         GeminiPoolExhausted — нет ни одного проекта с запасом по лимитам
@@ -241,12 +249,15 @@ class GeminiFreePool:
             if idx >= len(self.keys):
                 raise GeminiPoolExhausted("в координаторе больше слотов, чем ключей у бота")
             tried.add(idx)
-            cfg = {"temperature": 0, "maxOutputTokens": max_output_tokens, "candidateCount": 1}
+            selected_model = model or self.model
+            cfg = {"maxOutputTokens": max_output_tokens}
+            if not selected_model.startswith("gemini-3.8"):
+                cfg.update({"temperature": 0, "candidateCount": 1})
             if json_mode:
                 cfg["responseMimeType"] = "application/json"
             payload = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": cfg}
             try:
-                r = self._post(self.keys[idx], payload, timeout)
+                r = self._post(self.keys[idx], payload, timeout, model=model)
             except requests.RequestException:
                 self.quota.report(idx, handle, est, None, "error")
                 raise
