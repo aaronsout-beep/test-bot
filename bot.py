@@ -3477,11 +3477,25 @@ def fetch_instagram_posts() -> list:
         )
         r.raise_for_status()
         data = r.json()
-        if isinstance(data, list):
-            return data
         if isinstance(data, dict):
-            return data.get("items", []) or data.get("data", {}).get("items", [])
-        return []
+            data = data.get("items", []) or data.get("data", {}).get("items", [])
+        if not isinstance(data, list):
+            return []
+
+        # Apify возвращает error-записи вместо постов (например no_items) —
+        # отфильтровываем их и пишем причину в лог
+        valid_posts = []
+        for p in data:
+            if not isinstance(p, dict):
+                continue
+            if p.get("error") or p.get("errorDescription"):
+                print(
+                    f"  Apify error-запись @{p.get('username') or p.get('url')}: "
+                    f"{p.get('error')} — {str(p.get('errorDescription'))[:200]}"
+                )
+                continue
+            valid_posts.append(p)
+        return valid_posts
     except Exception as e:
         print(f"  Apify ошибка: {e}")
         return []
