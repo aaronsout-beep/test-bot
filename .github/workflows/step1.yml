@@ -69,6 +69,14 @@ jobs:
           SCWEET_AUTH_TOKEN:  ${{ secrets.SCWEET_AUTH_TOKEN }}
           SCWEET_CT0:         ${{ secrets.SCWEET_CT0 }}
           SCWEET_PROXY:       ${{ secrets.SCWEET_PROXY }}
+          APIFY_TOKEN:       ${{ secrets.APIFY_TOKEN }}
+          APIFY_POOL_URL:    ${{ secrets.APIFY_POOL_URL }}
+          APIFY_POOL_SECRET: ${{ secrets.APIFY_POOL_SECRET }}
+          APIFY_BASE_URL:    ${{ vars.APIFY_BASE_URL || 'https://api.apify.com/v2' }}
+          APIFY_RUN_TIMEOUT: ${{ vars.APIFY_RUN_TIMEOUT || '180' }}
+          APIFY_TWITTER_ACTOR: ${{ vars.APIFY_TWITTER_ACTOR || 'xquik~x-tweet-scraper' }}
+          APIFY_TWITTER_MAX_ITEMS: ${{ vars.APIFY_TWITTER_MAX_ITEMS || '50' }}
+          APIFY_TWITTER_MAX_TOTAL_CHARGE_USD: ${{ vars.APIFY_TWITTER_MAX_TOTAL_CHARGE_USD }}
           STEP1_LIMIT:        ${{ vars.STEP1_LIMIT || '50' }}
           VK_ACCESS_TOKEN:    ${{ secrets.VK_ACCESS_TOKEN }}
           VK_OWNER_ID:        ${{ secrets.VK_OWNER_ID }}
