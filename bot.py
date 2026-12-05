@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 NicoPaz Telegram Bot
-STEP 1: Twitter/Nitter по ключевым словам  -> Gemini + OpenRouter -> Telegram
+STEP 1: Twitter по ключевым словам  -> Gemini + OpenRouter -> Telegram
 STEP 2: Instagram через Apify               -> Gemini -> Telegram
 STEP 3: Twitter-аккаунты                   -> Gemini + OpenRouter -> Telegram
 
@@ -21,7 +21,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import requests
 from format_model.rag_layout import (
@@ -652,21 +652,12 @@ STEP3_SCAN_LIMIT = int(
         or str(max(STEP3_LIMIT, 50))
     ).strip()
 )
-STEP3_NITTER_FALLBACK = os.environ.get("STEP3_NITTER_FALLBACK", "1").strip().lower() not in {
-    "0", "false", "no", "off"
-}
-STEP3_NITTER_STALE_HOURS = float((os.environ.get("STEP3_NITTER_STALE_HOURS") or "12").strip())
-# Fallback для Шага 1: если Scweet вернул 0 твитов (тихий сбой — протухший токен,
-# бан/капча), пробуем добрать посты по тем же 11 аккаунтам через Nitter RSS
-# и отфильтровать их локально по STEP1_KEYWORDS. Работает только когда задан
-# STEP1_ACCOUNTS — при глобальном поиске (без списка аккаунтов) фоллбэка нет,
-# так как Nitter не умеет полнотекстовый поиск, только ленту аккаунта.
-STEP1_NITTER_FALLBACK = os.environ.get("STEP1_NITTER_FALLBACK", "1").strip().lower() not in {
-    "0", "false", "no", "off"
-}
+
 
 # Шаг 2
 APIFY_TOKEN = os.environ.get("APIFY_TOKEN", "").strip()
+APIFY_POOL_URL = (os.environ.get("APIFY_POOL_URL") or "").strip().rstrip("/")
+APIFY_POOL_SECRET = (os.environ.get("APIFY_POOL_SECRET") or "").strip()
 APIFY_BASE_URL = (os.environ.get("APIFY_BASE_URL") or "https://api.apify.com/v2").rstrip("/")
 APIFY_INSTAGRAM_ACTOR = (
     os.environ.get("APIFY_INSTAGRAM_ACTOR")
@@ -730,11 +721,7 @@ STEP4_ALLOWED_ACCOUNTS = {
     if a.strip()
 }
 
-NITTER_MIRRORS = [
-    "https://nitter.net",
-    "https://nitter.privacydev.net",
-    "https://nitter.poast.org",
-]
+
  
 _SIG_HASHTAG  = os.environ.get("SIGNATURE_HASHTAG", "").strip()
 _SIG_URL      = os.environ.get("SIGNATURE_URL", "").strip()
@@ -2937,23 +2924,22 @@ def fetch_rss_items(url: str) -> list:
 # ИЗВЛЕЧЕНИЕ МЕДИА
 # ════════════════════════════════════════════════════════════
 
-def normalize_nitter_media_url(raw_url: str, page_url: str) -> str:
+def normalize_feed_media_url(raw_url: str, page_url: str) -> str:
     url = html.unescape(raw_url or "").strip()
     url = unquote(url)
     url = urljoin(page_url, url)
 
-    # Sometimes Nitter wraps a full URL as /pic/https://...
+    # Прокси-ссылки вида /pic/https://... приводим к исходному URL
     url = re.sub(r"https?://[^/]+/pic/(https?://)", r"\1", url)
 
-    # Nitter proxies Twitter videos as /pic/video.twimg.com/...
+    # Прокси-ссылки на видео /pic/video.twimg.com/... -> прямой CDN
     url = re.sub(
         r"https?://[^/]+/pic/video\.twimg\.com/",
         "https://video.twimg.com/",
         url,
     )
 
-    # Nitter often uses /pic/orig/media/... or /pic/media/... proxies.
-    # Both must become the real Twitter CDN /media/... URL.
+    # Прокси /pic/orig/media/... и /pic/media/... -> реальный CDN Twitter /media/...
     url = re.sub(
         r"https?://[^/]+/pic/(?:orig/)?media/",
         "https://pbs.twimg.com/media/",
@@ -2980,14 +2966,14 @@ def add_media_item(media: list, url: str, media_type: str):
 
 
 def extract_media_from_feed_item(item: dict, base_url: str) -> list:
-    """Fallback: pull media directly from RSS/JSON content when the Nitter page fails."""
+    """Достаёт медиа напрямую из RSS/JSON-контента записи (RSSHub)."""
     media = []
     content_html = item.get("content_html", "") or ""
 
     if item.get("image"):
         add_media_item(
             media,
-            normalize_nitter_media_url(item["image"], base_url),
+            normalize_feed_media_url(item["image"], base_url),
             "photo",
         )
 
@@ -2998,7 +2984,7 @@ def extract_media_from_feed_item(item: dict, base_url: str) -> list:
     ):
         add_media_item(
             media,
-            normalize_nitter_media_url(m.group(1), base_url),
+            normalize_feed_media_url(m.group(1), base_url),
             "photo",
         )
 
@@ -3009,7 +2995,7 @@ def extract_media_from_feed_item(item: dict, base_url: str) -> list:
     ):
         add_media_item(
             media,
-            normalize_nitter_media_url(m.group(1), base_url),
+            normalize_feed_media_url(m.group(1), base_url),
             "video",
         )
 
@@ -3020,7 +3006,7 @@ def extract_media_from_feed_item(item: dict, base_url: str) -> list:
     ):
         add_media_item(
             media,
-            normalize_nitter_media_url(m.group(1), base_url),
+            normalize_feed_media_url(m.group(1), base_url),
             "video",
         )
 
@@ -3030,7 +3016,7 @@ def extract_media_from_feed_item(item: dict, base_url: str) -> list:
         html.unescape(content_html),
         re.I,
     ):
-        normalized = normalize_nitter_media_url(m.group(1), base_url)
+        normalized = normalize_feed_media_url(m.group(1), base_url)
         add_media_item(
             media,
             normalized,
@@ -3040,66 +3026,6 @@ def extract_media_from_feed_item(item: dict, base_url: str) -> list:
     if media:
         print(f"  Найдено {len(media)} медиафайлов в RSS item")
     return media[:10]
-
-
-def extract_media_from_nitter_page(post_url: str) -> list:
-    """
-    Парсим HTML страницу поста на Nitter: там обычно есть все картинки и видео,
-    а не только первое медиа из RSS.
-    """
-    for mirror in NITTER_MIRRORS:
-        media = []
-        page_url = re.sub(r"https?://[^/]+", mirror, post_url)
-        try:
-            r = requests.get(page_url, timeout=12, headers=REQUEST_HEADERS)
-            if r.status_code != 200:
-                print(f"  Nitter {mirror}: HTTP {r.status_code}")
-                continue
-
-            html_text = r.text
-
-            for m in re.finditer(
-                r"<img[^>]+src=[\"']([^\"']*(?:pbs\.twimg\.com|/pic/|nitter)[^\"']*)[\"']",
-                html_text,
-                re.I,
-            ):
-                url = normalize_nitter_media_url(m.group(1), page_url)
-                add_media_item(media, url, "photo")
-
-            for m in re.finditer(
-                r"<source[^>]+src=[\"']([^\"']+\.mp4[^\"']*)[\"']",
-                html_text,
-                re.I,
-            ):
-                url = normalize_nitter_media_url(m.group(1), page_url)
-                add_media_item(media, url, "video")
-
-            for m in re.finditer(
-                r"(?:src|href|data-url|data-src)=[\"']([^\"']*(?:video\.twimg\.com|/pic/video\.twimg\.com|\.mp4)[^\"']*)[\"']",
-                html_text,
-                re.I,
-            ):
-                url = normalize_nitter_media_url(m.group(1), page_url)
-                add_media_item(media, url, "video")
-
-            for m in re.finditer(
-                r"(https?://[^\"'<>\s]*(?:video\.twimg\.com|/pic/video\.twimg\.com)[^\"'<>\s]*\.mp4[^\"'<>\s]*)",
-                html.unescape(html_text),
-                re.I,
-            ):
-                url = normalize_nitter_media_url(m.group(1), page_url)
-                add_media_item(media, url, "video")
-
-            if media:
-                print(f"  Найдено {len(media)} медиафайлов на {mirror}")
-                for item in media[:10]:
-                    print(f"    media: {item['type']} {item['url'][:160]}")
-                return media[:10]
-
-        except Exception as e:
-            print(f"  Nitter HTML ошибка ({mirror}): {e}")
-
-    return []
 
 
 # ════════════════════════════════════════════════════════════
@@ -3442,17 +3368,80 @@ def build_apify_instagram_input() -> dict:
     return actor_input
 
 
+def apify_pool_is_configured() -> bool:
+    """Return whether the shared pool or legacy direct token is configured."""
+    if APIFY_POOL_URL:
+        return bool(APIFY_POOL_SECRET)
+    return bool(APIFY_TOKEN)
+
+
+def apify_run_sync_get_dataset_items(
+    actor: str, actor_input: dict, params: dict, timeout: int, label: str
+):
+    """Call Apify through the shared pool, or use the legacy single-token path."""
+    if APIFY_POOL_URL:
+        if not APIFY_POOL_SECRET:
+            print("  APIFY_POOL_URL задан, но APIFY_POOL_SECRET не задан")
+            return None
+        actor_path = quote(str(actor or "").strip().replace("/", "~"), safe="~")
+        url = (
+            APIFY_POOL_URL
+            + "/v1/actors/"
+            + actor_path
+            + "/run-sync-get-dataset-items"
+        )
+        token = APIFY_POOL_SECRET
+    else:
+        if not APIFY_TOKEN:
+            print("  APIFY_TOKEN не задан и общий Apify pool не настроен")
+            return None
+        actor_path = str(actor or "").strip().replace("/", "~")
+        url = APIFY_BASE_URL + "/acts/" + actor_path + "/run-sync-get-dataset-items"
+        token = APIFY_TOKEN
+
+    try:
+        response = requests.post(
+            url,
+            params=params,
+            json=actor_input,
+            headers={
+                **REQUEST_HEADERS,
+                "Authorization": "Bearer " + token,
+                "Content-Type": "application/json",
+            },
+            timeout=timeout,
+        )
+        nickname = response.headers.get("X-Apify-Key-Nickname", "").strip()
+        if nickname:
+            print("  Apify pool: сработал ключ @" + nickname + " (" + label + ")")
+        response.raise_for_status()
+        return response.json()
+    except requests.HTTPError as exc:
+        error_response = exc.response
+        status = error_response.status_code if error_response is not None else "?"
+        nickname = (
+            error_response.headers.get("X-Apify-Key-Nickname", "").strip()
+            if error_response is not None
+            else ""
+        )
+        suffix = "; ключ @" + nickname if nickname else ""
+        print("  Apify " + label + ": HTTP " + str(status) + suffix + "; запрос не выполнен")
+        return None
+    except Exception as exc:
+        print("  Apify " + label + ": ошибка " + type(exc).__name__)
+        return None
+
+
 def fetch_instagram_posts() -> list:
     """Fetch Instagram posts from Apify Instagram Post Scraper."""
-    if not APIFY_TOKEN:
-        print("  APIFY_TOKEN не задан — пропускаем")
+    if not apify_pool_is_configured():
+        print("  Apify pool или APIFY_TOKEN не настроен — пропускаем")
         return []
     if not APIFY_INSTAGRAM_ACCOUNTS and not APIFY_INSTAGRAM_INPUT_JSON:
         print("  STEP2_INSTAGRAM_ACCOUNTS не задан — пропускаем")
         return []
 
     actor_input = build_apify_instagram_input()
-    url = f"{APIFY_BASE_URL}/acts/{APIFY_INSTAGRAM_ACTOR}/run-sync-get-dataset-items"
     params = {
         "format": "json",
         "clean": "1",
@@ -3463,42 +3452,29 @@ def fetch_instagram_posts() -> list:
     if APIFY_MAX_TOTAL_CHARGE_USD:
         params["maxTotalChargeUsd"] = APIFY_MAX_TOTAL_CHARGE_USD
 
-    try:
-        r = requests.post(
-            url,
-            params=params,
-            json=actor_input,
-            headers={
-                **REQUEST_HEADERS,
-                "Authorization": f"Bearer {APIFY_TOKEN}",
-                "Content-Type": "application/json",
-            },
-            timeout=APIFY_RUN_TIMEOUT + 45,
-        )
-        r.raise_for_status()
-        data = r.json()
-        if isinstance(data, dict):
-            data = data.get("items", []) or data.get("data", {}).get("items", [])
-        if not isinstance(data, list):
-            return []
-
-        # Apify возвращает error-записи вместо постов (например no_items) —
-        # отфильтровываем их и пишем причину в лог
-        valid_posts = []
-        for p in data:
-            if not isinstance(p, dict):
-                continue
-            if p.get("error") or p.get("errorDescription"):
-                print(
-                    f"  Apify error-запись @{p.get('username') or p.get('url')}: "
-                    f"{p.get('error')} — {str(p.get('errorDescription'))[:200]}"
-                )
-                continue
-            valid_posts.append(p)
-        return valid_posts
-    except Exception as e:
-        print(f"  Apify ошибка: {e}")
+    data = apify_run_sync_get_dataset_items(
+        APIFY_INSTAGRAM_ACTOR, actor_input, params, APIFY_RUN_TIMEOUT + 45,
+        "Instagram profile scraper",
+    )
+    if data is None:
         return []
+    if isinstance(data, dict):
+        data = data.get("items", []) or data.get("data", {}).get("items", [])
+    if not isinstance(data, list):
+        return []
+
+    valid_posts = []
+    for post in data:
+        if not isinstance(post, dict):
+            continue
+        if post.get("error") or post.get("errorDescription"):
+            print(
+                f"  Apify error-запись @{post.get('username') or post.get('url')}: "
+                f"{post.get('error')} — {str(post.get('errorDescription'))[:200]}"
+            )
+            continue
+        valid_posts.append(post)
+    return valid_posts
 
 
 def instagram_media_from_apify_post(post: dict) -> list:
@@ -8788,19 +8764,6 @@ def send_to_telegram(
 # ВСПОМОГАТЕЛЬНЫЕ
 # ════════════════════════════════════════════════════════════
 
-def nitter_rss_url(account: str) -> str:
-    for mirror in NITTER_MIRRORS:
-        url = f"{mirror}/{account}/rss"
-        try:
-            r = requests.get(url, timeout=10, headers=REQUEST_HEADERS)
-            if r.status_code == 200 and "<rss" in r.text[:800].lower():
-                return url
-            print(f"  RSS @{account} на {mirror}: HTTP {r.status_code}")
-        except Exception as e:
-            print(f"  RSS @{account} на {mirror}: {e}")
-    return ""
-
-
 # ════════════════════════════════════════════════════════════
 # ШАГИ
 # ════════════════════════════════════════════════════════════
@@ -8893,6 +8856,37 @@ def sort_twitter_items_newest_first(items: list) -> list:
     return sorted(items or [], key=twitter_item_sort_key, reverse=True)
 
 
+def sort_twitter_items_oldest_first(items: list) -> list:
+    """Хронологический порядок: самый старый пост первым, самый новый последним."""
+    return sorted(items or [], key=twitter_item_sort_key)
+
+
+# Окно обработки твитов совпадает с фильтром is_too_old (MAX_AGE_DAYS суток).
+TWITTER_MAX_AGE_HOURS = MAX_AGE_DAYS * 24
+# Постраничная выгрузка ленты FxTwitter: размер страницы и предохранитель
+# от бесконечного цикла (50 * 20 = до 1000 публикаций на аккаунт).
+TWITTER_FETCH_PAGE_SIZE = 50
+TWITTER_FETCH_MAX_PAGES = 20
+
+
+def twitter_item_is_recent(item: dict, max_age_hours: float = TWITTER_MAX_AGE_HOURS) -> bool:
+    """True, если пост не старше окна. Пост без разбираемой даты не отбрасываем."""
+    dt = twitter_item_datetime(item)
+    if dt is None:
+        return True
+    return (datetime.now(timezone.utc) - dt) <= timedelta(hours=max_age_hours)
+
+
+def filter_recent_twitter_items(items: list, label: str = "") -> list:
+    """Оставляет посты за последние 48 часов и пишет одну строку про отброшенные."""
+    items = list(items or [])
+    recent = [it for it in items if twitter_item_is_recent(it)]
+    dropped = len(items) - len(recent)
+    if dropped:
+        print(f"  {label}: старше {TWITTER_MAX_AGE_HOURS:g} ч отброшено {dropped}, осталось {len(recent)}")
+    return recent
+
+
 def twitter_merge_key(item: dict) -> str:
     post_id = str(item.get("post_id") or "").strip()
     if post_id:
@@ -8924,7 +8918,7 @@ def merge_twitter_results(*groups: list) -> list:
                 continue
             seen.add(key)
             merged.append(item)
-    return sort_twitter_items_newest_first(merged)
+    return sort_twitter_items_oldest_first(merged)
 
 
 def twitter_newest_age_hours(items: list) -> float | None:
@@ -9676,7 +9670,7 @@ def fetch_tweets_with_fallback(
             return result
         print(f"  [fallback chain] {label}: status={result['status']} — пробуем следующее звено")
     # Все три звена дали сбой — возвращаем последний статус как есть;
-    # вызывающий код (алерты, Nitter-фолбэк) уже умеет его обрабатывать.
+    # вызывающий код (алерты) уже умеет его обрабатывать.
     return result
 
 
@@ -9920,81 +9914,6 @@ def normalize_twitter_post_url(url: str, post_id: str = "") -> str:
     return url
 
 
-def nitter_item_text(account: str, item: dict) -> str:
-    title = html.unescape(str(item.get("title") or "")).strip()
-    content = html.unescape(str(item.get("content_text") or "")).strip()
-    text = title or content
-    account_re = re.escape(account.lstrip("@"))
-    patterns = (
-        rf"^\s*@?{account_re}\s*:\s*",
-        rf"^\s*[^:]+?\(\s*@?{account_re}\s*\)\s*:\s*",
-        rf"^\s*{account_re}\s+on\s+(?:X|Twitter)\s*:\s*",
-    )
-    for pattern in patterns:
-        text = re.sub(pattern, "", text, flags=re.I)
-    text = re.sub(r"\s+(?:/|-)\s*Nitter\s*$", "", text, flags=re.I)
-    return text.strip() or content
-
-
-def fetch_nitter_account_tweets(account: str, limit: int = 20) -> list:
-    account = normalize_twitter_account(account)
-    if not account:
-        return []
-
-    rss_url = nitter_rss_url(account)
-    if not rss_url:
-        print(f"  Nitter @{account}: RSS недоступен")
-        return []
-
-    items = fetch_rss_items(rss_url)
-    results = []
-    for item in items[:limit]:
-        post_url = normalize_twitter_post_url(item.get("url") or item.get("id"), "")
-        ids = twitter_status_ids_from_text(post_url or str(item.get("id") or ""))
-        post_id = sorted(ids)[0] if ids else ""
-        if post_id and not post_url:
-            post_url = normalize_twitter_post_url("", post_id)
-
-        raw = nitter_item_text(account, item)
-        pub_date = str(item.get("date_published") or "")
-        if not raw:
-            continue
-
-        repost_reason = scweet_repost_reference_reason({}, raw, post_id)
-        if repost_reason:
-            print(f"  Nitter @{account}: репост/ссылка — пропуск ({repost_reason})")
-            continue
-
-        media_items = extract_media_from_feed_item(item, rss_url)
-        if not media_items and post_url:
-            media_items = extract_media_from_nitter_page(post_url)
-        if not media_items:
-            continue
-
-        results.append(
-            {
-                "post_id": post_id,
-                "post_url": post_url,
-                "author": account,
-                "raw": raw,
-                "pub_date": pub_date,
-                "media_items": media_items,
-            }
-        )
-
-    results = sort_twitter_items_newest_first(results)
-    print(f"  Nitter @{account}: получено {len(items)} RSS items, с медиа: {len(results)}")
-    return results
-
-
-def fetch_nitter_accounts_tweets(accounts: list, limit: int = 20) -> list:
-    results = []
-    for account in accounts or []:
-        results.extend(fetch_nitter_account_tweets(account, limit=limit))
-    return sort_twitter_items_newest_first(results)
-
-
-
 def fxtwitter_status_media(status: dict) -> list:
     """Преобразует открытые вложения FxTwitter к формату бота."""
     media = status.get("media") or {}
@@ -10044,14 +9963,18 @@ def fetch_fxtwitter_account_tweets(account: str, limit: int = 50) -> dict:
         return _result(status="invalid_account")
 
     url = f"https://api.fxtwitter.com/2/profile/{account}/statuses"
-    remaining = max(1, int(limit or 1))
+    # limit больше не ограничивает выгрузку: читаем ленту постранично, пока
+    # не дойдём до публикаций старше 48 часов (или пока лента не закончится).
+    page_size = TWITTER_FETCH_PAGE_SIZE
     cursor = None
     raw_count = 0
     output = []
     successful_page = False
+    pages_read = 0
+    seen_cursors = set()
 
-    while remaining > 0:
-        page_size = min(100, remaining)
+    while pages_read < TWITTER_FETCH_MAX_PAGES:
+        pages_read += 1
         params = {"count": page_size}
         if cursor:
             params["cursor"] = cursor
@@ -10079,6 +10002,7 @@ def fetch_fxtwitter_account_tweets(account: str, limit: int = 50) -> dict:
             print(f"  FxTwitter @{account}: поле results имеет неожиданный формат")
             return _result(output, raw_count, "invalid_response")
         raw_count += len(page)
+        page_start = len(output)
 
         for status in page:
             if not isinstance(status, dict):
@@ -10112,7 +10036,15 @@ def fetch_fxtwitter_account_tweets(account: str, limit: int = 50) -> dict:
                 "raw_status": status,
             })
 
-        remaining -= max(len(page), 1)
+        # Если на странице все датированные посты старше окна, глубже идти не нужно
+        # (закреплённый старый пост на первой странице сам по себе не останавливает).
+        page_dts = [twitter_item_datetime(it) for it in output[page_start:]]
+        page_dts = [dt for dt in page_dts if dt]
+        page_all_old = bool(page_dts) and all(
+            (datetime.now(timezone.utc) - dt) > timedelta(hours=TWITTER_MAX_AGE_HOURS)
+            for dt in page_dts
+        )
+
         cursor_info = payload.get("cursor")
         if isinstance(cursor_info, dict):
             cursor = cursor_info.get("bottom") or cursor_info.get("next")
@@ -10120,11 +10052,13 @@ def fetch_fxtwitter_account_tweets(account: str, limit: int = 50) -> dict:
             cursor = cursor_info
         else:
             cursor = None
-        if not page or not cursor or len(page) < page_size:
+        if not page or not cursor or page_all_old or cursor in seen_cursors:
             break
+        seen_cursors.add(cursor)
 
-    print(f"  FxTwitter @{account}: получено {raw_count} публикаций")
-    return _result(sort_twitter_items_newest_first(output), raw_count)
+    print(f"  FxTwitter @{account}: получено {raw_count} публикаций (страниц: {pages_read})")
+    recent = filter_recent_twitter_items(output, f"FxTwitter @{account}")
+    return _result(sort_twitter_items_oldest_first(recent), raw_count)
 
 
 def fetch_fxtwitter_accounts_tweets(accounts: list, limit: int = 50) -> dict:
@@ -10148,7 +10082,7 @@ def fetch_fxtwitter_accounts_tweets(accounts: list, limit: int = 50) -> dict:
     else:
         status = "ok"
     print(f"  FxTwitter: аккаунтов успешно={successes}, ошибок={failures}, публикаций={raw_count}")
-    return {"tweets": sort_twitter_items_newest_first(results), "raw_count": raw_count, "status": status}
+    return {"tweets": sort_twitter_items_oldest_first(results), "raw_count": raw_count, "status": status}
 
 
 def _twitter_item_from_syndication(tweet: dict, account: str) -> dict:
@@ -10231,10 +10165,9 @@ def fetch_x_syndication_account_tweets(account: str, limit: int = 50) -> dict:
             item = _twitter_item_from_syndication(tweet, account)
             if item.get("post_id"):
                 output.append(item)
-            if len(output) >= limit:
-                break
         print(f"  X Syndication @{account}: получено {len(output)} публикаций")
-        return {"tweets": sort_twitter_items_newest_first(output), "raw_count": len(output), "status": "ok"}
+        recent = filter_recent_twitter_items(output, f"X Syndication @{account}")
+        return {"tweets": sort_twitter_items_oldest_first(recent), "raw_count": len(output), "status": "ok"}
     except Exception as exc:
         print(f"  X Syndication @{account}: ошибка: {exc}")
         return {"tweets": [], "raw_count": 0, "status": "fetch_error"}
@@ -10296,7 +10229,7 @@ def fetch_rsshub_account_tweets(account: str, limit: int = 50) -> dict:
         response.raise_for_status()
         items = _rsshub_feed_items(response.text)
         output = []
-        for item in items[:max(limit, 1)]:
+        for item in items:
             post_url = normalize_twitter_post_url(item.get("url") or item.get("id") or "", "")
             ids = twitter_status_ids_from_text(post_url or str(item.get("id") or ""))
             post_id = sorted(ids)[0] if ids else ""
@@ -10319,7 +10252,8 @@ def fetch_rsshub_account_tweets(account: str, limit: int = 50) -> dict:
                 "media_items": media_items[:10],
             })
         print(f"  RSSHub @{account}: получено {len(items)} RSS-записей")
-        return {"tweets": sort_twitter_items_newest_first(output), "raw_count": len(items), "status": "ok"}
+        recent = filter_recent_twitter_items(output, f"RSSHub @{account}")
+        return {"tweets": sort_twitter_items_oldest_first(recent), "raw_count": len(items), "status": "ok"}
     except Exception as exc:
         print(f"  RSSHub @{account}: ошибка: {exc}")
         return {"tweets": [], "raw_count": 0, "status": "fetch_error"}
@@ -10359,47 +10293,16 @@ def fetch_public_profile_fallbacks(accounts: list, limit: int = 50, source_statu
         f"  Публичные резервы: Syndication аккаунтов с данными={syndication_ok}, "
         f"RSSHub без ошибки={rsshub_ok}, публикаций={raw_count}"
     )
-    return {"tweets": sort_twitter_items_newest_first(results), "raw_count": raw_count, "status": status}
-
-
-def step3_should_use_nitter_fallback(tweets: list) -> bool:
-    if not STEP3_NITTER_FALLBACK:
-        return False
-    newest_age = twitter_newest_age_hours(tweets)
-    if newest_age is None:
-        print("  Основной источник не дал датированных публикаций — включаем Nitter fallback")
-        return True
-    if newest_age > STEP3_NITTER_STALE_HOURS:
-        print(
-            "  Результаты основного источника выглядят устаревшими "
-            f"(самый свежий твит {newest_age:.1f} ч назад) — включаем Nitter fallback"
-        )
-        return True
-    return False
+    return {"tweets": sort_twitter_items_oldest_first(results), "raw_count": raw_count, "status": status}
 
 
 def tweet_matches_keywords(raw_text: str, keywords: list) -> bool:
     """Проверяет ключевые слова в тексте публикации без учёта регистра.
-    Нужна для локальной фильтрации лент профилей FxTwitter и Nitter."""
+    Нужна для локальной фильтрации лент профилей FxTwitter, Syndication и RSSHub."""
     if not keywords:
         return True
     lowered = str(raw_text or "").lower()
     return any(kw in lowered for kw in keywords if kw)
-
-
-def step1_should_use_nitter_fallback(scweet_result: dict) -> bool:
-    if not STEP1_NITTER_FALLBACK:
-        return False
-    if not STEP1_ACCOUNTS:
-        # Без списка аккаунтов у Nitter нет способа сделать тот же поиск —
-        # RSS отдаёт только ленту конкретного аккаунта.
-        return False
-    if scweet_result.get("status") != "ok":
-        return False
-    if scweet_result.get("raw_count", 0) > 0:
-        return False
-    print("  Scweet вернул 0 твитов (Шаг 1) — включаем Nitter fallback")
-    return True
 
 
 def check_scweet_zero_raw_alert(step_label: str, source_label: str, scweet_result: dict) -> None:
@@ -10472,26 +10375,6 @@ def step1_twitter_keywords(published: set) -> set:
             check_scweet_zero_raw_alert("Шаг 1", source_label, scweet_result)
             tweets = merge_twitter_results(tweets, scweet_result.get("tweets") or [])
 
-        # Nitter остаётся последним бесплатным резервом для заданных профилей.
-        if STEP1_NITTER_FALLBACK and (source_result["status"] != "ok" or not tweets):
-            raw_fallback_tweets = fetch_nitter_accounts_tweets(
-                STEP1_ACCOUNTS, limit=STEP1_LIMIT
-            )
-            fallback_tweets = [
-                tw for tw in raw_fallback_tweets
-                if tweet_matches_keywords(tw.get("raw", ""), STEP1_KEYWORDS)
-            ]
-            if fallback_tweets:
-                before_merge = len(tweets)
-                tweets = merge_twitter_results(tweets, fallback_tweets)
-                print(
-                    f"  Step 1 merge: источники {before_merge} + Nitter "
-                    f"(после фильтра по ключевым словам) {len(fallback_tweets)} "
-                    f"=> {len(tweets)}"
-                )
-            else:
-                print("  Nitter fallback: совпадений по ключевым словам не найдено")
-
     else:
         # Без STEP1_ACCOUNTS нужен именно поиск по всему X. FxTwitter читает
         # только профили, поэтому для глобального поиска оставляем Scweet.
@@ -10505,6 +10388,9 @@ def step1_twitter_keywords(published: set) -> set:
         )
         tweets = tweets_result["tweets"]
         check_scweet_zero_raw_alert("Шаг 1", source_label, tweets_result)
+
+    # Публикуем от самого старого к самому новому.
+    tweets = sort_twitter_items_oldest_first(tweets)
 
     for tw in tweets:
         post_id     = tw["post_id"]
@@ -10601,8 +10487,8 @@ def step1_twitter_keywords(published: set) -> set:
 
 def step2_instagram(published: set) -> set:
     print("\n══════ ШАГ 2: Instagram ══════")
-    if not APIFY_TOKEN:
-        print("  APIFY_TOKEN не задан — пропускаем")
+    if not apify_pool_is_configured():
+        print("  Apify pool или APIFY_TOKEN не настроен — пропускаем")
         return published
     if not APIFY_INSTAGRAM_ACCOUNTS and not APIFY_INSTAGRAM_INPUT_JSON:
         print("  STEP2_INSTAGRAM_ACCOUNTS не задан — пропускаем")
@@ -10726,9 +10612,10 @@ def step3_twitter_accounts(published: set) -> set:
     source_result = fetch_fxtwitter_accounts_tweets(STEP3_ACCOUNTS, limit=scan_limit)
     tweets = source_result["tweets"]
 
-    # Если FxTwitter упал или не дал свежих постов, последовательно пробуем
-    # X Syndication и RSSHub. Они читают публичный профиль без cookies.
-    if source_result["status"] != "ok" or not tweets or step3_should_use_nitter_fallback(tweets):
+    # Если FxTwitter упал или вернул пустую ленту (raw_count = 0 до фильтра по
+    # возрасту), последовательно пробуем X Syndication и RSSHub. Тишина аккаунта
+    # за последние 48 часов сама по себе не повод идти в резервные источники.
+    if source_result["status"] != "ok" or not source_result.get("raw_count"):
         print("  FxTwitter не дал надёжный результат — пробуем X Syndication и RSSHub")
         public_result = fetch_public_profile_fallbacks(STEP3_ACCOUNTS, limit=scan_limit)
         tweets = merge_twitter_results(tweets, public_result.get("tweets") or [])
@@ -10746,12 +10633,9 @@ def step3_twitter_accounts(published: set) -> set:
         check_scweet_zero_raw_alert("Шаг 3", ",".join(STEP3_ACCOUNTS), scweet_result)
         tweets = merge_twitter_results(tweets, scweet_result.get("tweets") or [])
 
-    if step3_should_use_nitter_fallback(tweets):
-        fallback_tweets = fetch_nitter_accounts_tweets(STEP3_ACCOUNTS, limit=scan_limit)
-        if fallback_tweets:
-            before_merge = len(tweets)
-            tweets = merge_twitter_results(tweets, fallback_tweets)
-            print(f"  Step 3 merge: текущие источники {before_merge} + Nitter {len(fallback_tweets)} => {len(tweets)}")
+    # Публикуем строго от самого старого к самому новому (в пределах 48 часов).
+    tweets = sort_twitter_items_oldest_first(tweets)
+    print(f"  К обработке (не старше {TWITTER_MAX_AGE_HOURS:g} ч): {len(tweets)}")
 
     for tw in tweets:
         post_id     = tw["post_id"]
@@ -10917,17 +10801,16 @@ def fetch_hashtag_posts(hashtag: str) -> list:
     Заходит во вкладку Tagged аккаунта hashtag (из STEP4_HASHTAGS) и возвращает
     все посты оттуда. Фильтрация по STEP4_ALLOWED_ACCOUNTS происходит снаружи.
     """
-    if not APIFY_TOKEN:
+    if not apify_pool_is_configured():
         return []
 
     actor_input = {
-        "username": [hashtag],  # аккаунт, чью вкладку Tagged скрапим
+        "username": [hashtag],
         "resultsLimit": APIFY_HASHTAG_RESULTS_LIMIT,
     }
     if APIFY_HASHTAG_ONLY_NEWER_THAN:
         actor_input["onlyPostsNewerThan"] = APIFY_HASHTAG_ONLY_NEWER_THAN
 
-    url = f"{APIFY_BASE_URL}/acts/{APIFY_HASHTAG_ACTOR}/run-sync-get-dataset-items"
     params = {
         "format": "json",
         "clean": "1",
@@ -10936,40 +10819,28 @@ def fetch_hashtag_posts(hashtag: str) -> list:
     if APIFY_MAX_TOTAL_CHARGE_USD:
         params["maxTotalChargeUsd"] = APIFY_MAX_TOTAL_CHARGE_USD
 
-    try:
-        r = requests.post(
-            url,
-            params=params,
-            json=actor_input,
-            headers={
-                **REQUEST_HEADERS,
-                "Authorization": f"Bearer {APIFY_TOKEN}",
-                "Content-Type": "application/json",
-            },
-            timeout=APIFY_RUN_TIMEOUT + 45,
-        )
-        r.raise_for_status()
-        data = r.json()
-        posts = flatten_hashtag_posts(data)
-        if not posts and isinstance(data, list):
-            posts = data
-        elif not posts and isinstance(data, dict):
-            posts = data.get("items", []) or data.get("data", {}).get("items", [])
-
-        # Фильтруем error-записи которые Apify возвращает вместо постов
-        valid_posts = []
-        for p in posts:
-            if not isinstance(p, dict):
-                continue
-            if p.get("error") or p.get("errorDescription") or p.get("requestErrorMessages"):
-                err = p.get("errorDescription") or p.get("error") or p.get("requestErrorMessages")
-                print(f"  Apify error-запись (пропуск): {str(err)[:200]}")
-                continue
-            valid_posts.append(p)
-        return valid_posts
-    except Exception as e:
-        print(f"  Apify hashtag ошибка (#{hashtag}): {e}")
+    data = apify_run_sync_get_dataset_items(
+        APIFY_HASHTAG_ACTOR, actor_input, params, APIFY_RUN_TIMEOUT + 45,
+        "Tagged scraper #" + hashtag,
+    )
+    if data is None:
         return []
+    posts = flatten_hashtag_posts(data)
+    if not posts and isinstance(data, list):
+        posts = data
+    elif not posts and isinstance(data, dict):
+        posts = data.get("items", []) or data.get("data", {}).get("items", [])
+
+    valid_posts = []
+    for post in posts:
+        if not isinstance(post, dict):
+            continue
+        if post.get("error") or post.get("errorDescription") or post.get("requestErrorMessages"):
+            err = post.get("errorDescription") or post.get("error") or post.get("requestErrorMessages")
+            print(f"  Apify error-запись (пропуск): {str(err)[:200]}")
+            continue
+        valid_posts.append(post)
+    return valid_posts
 
 
 def hashtag_post_owner(post: dict) -> str:
@@ -11090,8 +10961,8 @@ def tagged_media_from_apify_post(post: dict, keyword: str) -> list:
 
 def step4_instagram_hashtags(published: set) -> set:
     print("\n══════ ШАГ 4: Instagram Tagged ══════")
-    if not APIFY_TOKEN:
-        print("  APIFY_TOKEN не задан — пропускаем")
+    if not apify_pool_is_configured():
+        print("  Apify pool или APIFY_TOKEN не настроен — пропускаем")
         return published
     if not STEP4_HASHTAGS:
         print("  STEP4_HASHTAGS (упоминания для поиска) не заданы — пропускаем")
