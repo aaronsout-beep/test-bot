@@ -3897,15 +3897,11 @@ def translate_gemini(text: str, errors: list | None = None) -> str | None:
 # Лимиты ниже — ЗНАЧЕНИЯ ПО УМОЛЧАНИЮ, сверьте их с AI Studio (Rate limits) для
 # вашей модели и при необходимости задайте через переменные окружения.
 GEMINI_FREE_MODEL = (os.environ.get("GEMINI_FREE_MODEL") or "gemini-3.5-flash-lite").strip()
-# Цепочка моделей пула для перевода/глоссария/стиля: сначала GEMINI_TEXT_MODEL
-# (gemini-3.8-flash) по ключам пула, затем GEMINI_FREE_MODEL (gemini-3.5-flash-lite).
-# Лимиты попыток на модель — в GeminiFreePool (4 ключа при таймауте, 3 при 5xx).
+# Все операции бесплатного Gemini-пула (перевод, глоссарий, стиль, дубли и
+# вёрстка) выполняются через одну модель GEMINI_FREE_MODEL.
+# Лимиты попыток по ключам — в GeminiFreePool (4 ключа при таймауте, 3 при 5xx).
 def gemini_free_text_chain() -> list:
-    chain = []
-    for m in (GEMINI_TEXT_MODEL, GEMINI_FREE_MODEL):
-        if m and m not in chain:
-            chain.append(m)
-    return chain
+    return [GEMINI_FREE_MODEL]
 GEMINI_FREE_RPM = int(os.environ.get("GEMINI_FREE_RPM") or 15)
 GEMINI_FREE_TPM = int(os.environ.get("GEMINI_FREE_TPM") or 250000)
 GEMINI_FREE_RPD = int(os.environ.get("GEMINI_FREE_RPD") or 500)
@@ -3984,7 +3980,7 @@ def translate_gemini_free(text: str, errors: list | None = None) -> str | None:
             prompt, max_output_tokens=2000, timeout=GEMINI_FREE_TIMEOUT,
             models=gemini_free_text_chain(),
         )
-        used_model = usage.get("_model") or GEMINI_TEXT_MODEL
+        used_model = usage.get("_model") or GEMINI_FREE_MODEL
         log_usage(
             "translate", used_model, "gemini",
             usage.get("promptTokenCount"), usage.get("candidatesTokenCount"),
@@ -4037,13 +4033,8 @@ def gemini_free_text(
     pool = _get_gemini_free_pool()
     if pool is None:
         return None
-    # glossary_edit/style_edit: цепочка 3.8-flash → 3.5-flash-lite (как у перевода);
-    # остальные операции — только лёгкая GEMINI_FREE_MODEL.
-    chain = (
-        gemini_free_text_chain()
-        if operation in {"glossary_edit", "style_edit"}
-        else [GEMINI_FREE_MODEL]
-    )
+    # Все операции пула используют одну модель GEMINI_FREE_MODEL.
+    chain = gemini_free_text_chain()
     selected_model = chain[0]
     try:
         text, key_no, usage = pool.generate(
