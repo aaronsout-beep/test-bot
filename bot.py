@@ -679,6 +679,11 @@ APIFY_INSTAGRAM_INPUT_JSON = os.environ.get("APIFY_INSTAGRAM_INPUT_JSON", "").st
 APIFY_RUN_TIMEOUT = int((os.environ.get("APIFY_RUN_TIMEOUT") or "180").strip())
 APIFY_MAX_ITEMS = os.environ.get("APIFY_MAX_ITEMS", "").strip()
 APIFY_MAX_TOTAL_CHARGE_USD = os.environ.get("APIFY_MAX_TOTAL_CHARGE_USD", "").strip()
+# Twitter/X аварийный резерв для шагов 1 и 3. Actor запускается только если
+# все обычные парсеры завершились ошибкой; пустой успешный ответ не расходует Apify.
+APIFY_TWITTER_ACTOR = (os.environ.get("APIFY_TWITTER_ACTOR") or "xquik~x-tweet-scraper").strip().replace("/", "~")
+APIFY_TWITTER_MAX_ITEMS = max(1, int((os.environ.get("APIFY_TWITTER_MAX_ITEMS") or "50").strip()))
+APIFY_TWITTER_MAX_TOTAL_CHARGE_USD = (os.environ.get("APIFY_TWITTER_MAX_TOTAL_CHARGE_USD") or "0.05").strip()
 INSTAGRAM_SCRAPER = (os.environ.get("INSTAGRAM_SCRAPER") or "local").strip().lower()
 INSTAGRAM_WEB_APP_ID = (os.environ.get("INSTAGRAM_WEB_APP_ID") or "936619743392459").strip()
 INSTAGRAM_COOKIE = os.environ.get("INSTAGRAM_COOKIE", "").strip()
@@ -9674,6 +9679,157 @@ def fetch_tweets_with_fallback(
     return result
 
 
+def _apify_twitter_media_items(row: dict) -> list:
+    """Convert Xquik's flat/rich media fields into the bot's media contract."""
+    media_items = []
+
+    def add_urls(value, media_type="photo"):
+        if isinstance(value, str):
+            url = value.strip()
+            if url.startswith("//"):
+                url = "https:" + url
+            if re.match(r"^https?://", url, flags=re.I):
+                resolved_type = "video" if media_type == "video" or is_twitter_video_url(url) else "photo"
+                add_media_item(media_items, url, resolved_type)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                add_urls(item, media_type)
+
+    # Flat output fields are the most stable part of the Actor schema.
+    add_urls(row.get("imageUrls") or row.get("image_urls") or [], "photo")
+    add_urls(row.get("videoUrls") or row.get("video_urls") or [], "video")
+    add_urls(row.get("gifUrls") or row.get("gif_urls") or [], "video")
+    add_urls(row.get("mediaUrls") or row.get("media_urls") or [], "photo")
+
+    nested = row.get("media")
+    if isinstance(nested, list):
+        for entry in nested:
+            if not isinstance(entry, dict):
+                continue
+            kind = str(entry.get("type") or entry.get("mediaType") or entry.get("media_type") or "").lower()
+            media_type = "video" if any(token in kind for token in ("video", "gif", "animated")) else "photo"
+            variants = entry.get("variants")
+            if isinstance(variants, list):
+                candidates = [v for v in variants if isinstance(v, dict) and v.get("url")]
+                video_candidates = [
+                    v for v in candidates
+                    if "video" in str(v.get("contentType") or v.get("content_type") or "").lower()
+                    or is_twitter_video_url(str(v.get("url") or ""))
+                ]
+                if video_candidates:
+                    best = max(video_candidates, key=lambda v: int(v.get("bitrate") or 0))
+                    add_urls(best.get("url"), "video")
+                    continue
+            for key in ("url", "mediaUrl", "media_url", "mediaUrlHttps", "media_url_https", "videoUrl", "video_url"):
+                if entry.get(key):
+                    add_urls(entry[key], media_type)
+
+    return media_items[:10]
+
+
+def fetch_tweets_with_apify_fallback(
+    keywords: list,
+    from_accounts: list | None = None,
+    limit: int = 50,
+) -> dict:
+    """Fetch tweets through Xquik only after the existing Twitter parser chain fails."""
+    def result(tweets=None, raw_count=0, status="ok"):
+        return {"tweets": tweets or [], "raw_count": raw_count, "status": status}
+
+    if not apify_pool_is_configured():
+        print("  Twitter-парсеры упали, но Apify не настроен — резерв пропущен")
+        return result(status="not_configured")
+
+    accounts = [
+        account for account in (normalize_twitter_account(a) for a in (from_accounts or []))
+        if account
+    ]
+    actor_limit = max(1, min(int(limit or 1), APIFY_TWITTER_MAX_ITEMS))
+    actor_input = {
+        "maxItems": actor_limit,
+        "outputVariant": "rich",
+        "outputPreset": "flat",
+        "fieldStyle": "camelCase",
+        "queryType": "Latest",
+        "tweetTypes": {"excludeRetweets": True, "excludeReplies": True},
+    }
+
+    if accounts:
+        actor_input["twitterHandles"] = accounts
+        actor_input["mode"] = "profileTweets"
+        actor_input["maxItemsPerTarget"] = actor_limit
+    else:
+        query = _build_twitter_fallback_query(keywords, [])
+        if not query:
+            return result(status="no_query")
+        actor_input["searchTerms"] = [query]
+        actor_input["mode"] = "search"
+
+    params = {"timeout": str(APIFY_RUN_TIMEOUT)}
+    if APIFY_TWITTER_MAX_TOTAL_CHARGE_USD:
+        params["maxTotalChargeUsd"] = APIFY_TWITTER_MAX_TOTAL_CHARGE_USD
+
+    print(
+        f"  Apify Xquik fallback: actor={APIFY_TWITTER_ACTOR}, "
+        f"аккаунтов={len(accounts)}, maxItems={actor_limit}"
+    )
+    rows = apify_run_sync_get_dataset_items(
+        APIFY_TWITTER_ACTOR, actor_input, params, APIFY_RUN_TIMEOUT + 45, "Xquik Twitter fallback"
+    )
+    if rows is None:
+        return result(status="apify_error")
+    if isinstance(rows, dict):
+        rows = rows.get("items") or rows.get("data") or []
+    if not isinstance(rows, list):
+        print("  Apify Xquik: неожиданный формат ответа Actor")
+        return result(status="invalid_response")
+
+    tweets = []
+    raw_count = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        post_id = str(row.get("id") or row.get("tweetId") or row.get("tweet_id") or "").strip()
+        row_type = str(row.get("resultType") or row.get("result_type") or "").lower()
+        if not post_id or post_id.startswith("diag:") or row_type in {"diagnostic", "input_status"}:
+            continue
+        raw_count += 1
+
+        author_obj = row.get("author") if isinstance(row.get("author"), dict) else {}
+        author = normalize_twitter_account(
+            row.get("authorUsername") or row.get("author_username")
+            or author_obj.get("username") or author_obj.get("screenName")
+            or author_obj.get("screen_name") or ""
+        )
+        post_url = normalize_twitter_post_url(
+            row.get("url") or row.get("tweetUrl") or row.get("twitterUrl")
+            or row.get("tweet_url") or "", post_id
+        )
+        author = author or twitter_author_from_url(post_url) or "twitter"
+        text = str(row.get("text") or row.get("fullText") or row.get("full_text") or "").strip()
+        pub_date = str(row.get("createdAt") or row.get("created_at") or row.get("timestamp") or "").strip()
+        media_items = _apify_twitter_media_items(row)
+
+        if row.get("isRetweet") or row.get("is_retweet") or str(row.get("type") or "").lower() == "retweet":
+            continue
+        if accounts and keywords and not tweet_matches_keywords(text, keywords):
+            continue
+        if not media_items:
+            continue
+        tweets.append({
+            "post_id": post_id,
+            "post_url": post_url,
+            "author": author,
+            "raw": text,
+            "pub_date": pub_date,
+            "media_items": media_items,
+        })
+
+    tweets = sort_twitter_items_newest_first(tweets)
+    print(f"  Apify Xquik: строк={raw_count}, подходящих твитов с медиа={len(tweets)}")
+    return result(tweets=tweets, raw_count=raw_count, status="ok")
+
+
 def fetch_scweet_tweets(
     keywords: list,
     from_accounts: list | None = None,
@@ -10364,8 +10520,12 @@ def step1_twitter_keywords(published: set) -> set:
         else:
             public_result = {"status": "ok"}
 
+        # Сохраняем статус последнего звена цепочки. На успешный пустой ответ
+        # Apify не вызываем: это нормальный результат поиска, а не сбой.
+        parser_status = public_result.get("status", "fetch_error")
+
         # Если бесплатные источники не сработали, сохраняем прежний Scweet fallback.
-        if public_result.get("status") != "ok" and SCWEET_AUTH_TOKEN:
+        if parser_status != "ok" and SCWEET_AUTH_TOKEN:
             print("  FxTwitter, Syndication и RSSHub недоступны — пробуем Scweet")
             scweet_result = fetch_tweets_with_fallback(
                 keywords=STEP1_KEYWORDS,
@@ -10373,21 +10533,39 @@ def step1_twitter_keywords(published: set) -> set:
                 limit=STEP1_LIMIT,
             )
             check_scweet_zero_raw_alert("Шаг 1", source_label, scweet_result)
+            parser_status = scweet_result.get("status", "fetch_error")
             tweets = merge_twitter_results(tweets, scweet_result.get("tweets") or [])
+
+        if parser_status != "ok":
+            print("  Цепочка обычных парсеров завершилась ошибкой — пробуем Apify Xquik")
+            apify_result = fetch_tweets_with_apify_fallback(
+                keywords=STEP1_KEYWORDS, from_accounts=STEP1_ACCOUNTS, limit=STEP1_LIMIT
+            )
+            if apify_result.get("status") == "ok":
+                tweets = merge_twitter_results(tweets, apify_result.get("tweets") or [])
 
     else:
         # Без STEP1_ACCOUNTS нужен именно поиск по всему X. FxTwitter читает
         # только профили, поэтому для глобального поиска оставляем Scweet.
+        tweets_result = {"status": "no_token", "tweets": [], "raw_count": 0}
         if not SCWEET_AUTH_TOKEN:
-            print("  Для глобального поиска нужен SCWEET_AUTH_TOKEN; список аккаунтов не задан")
-            return published
-        tweets_result = fetch_tweets_with_fallback(
-            keywords=STEP1_KEYWORDS,
-            from_accounts=None,
-            limit=STEP1_LIMIT,
-        )
-        tweets = tweets_result["tweets"]
-        check_scweet_zero_raw_alert("Шаг 1", source_label, tweets_result)
+            print("  SCWEET_AUTH_TOKEN не задан — пропускаем авторизованные парсеры и пробуем Apify после них")
+        else:
+            tweets_result = fetch_tweets_with_fallback(
+                keywords=STEP1_KEYWORDS,
+                from_accounts=None,
+                limit=STEP1_LIMIT,
+            )
+            check_scweet_zero_raw_alert("Шаг 1", source_label, tweets_result)
+
+        tweets = tweets_result.get("tweets") or []
+        if tweets_result.get("status") != "ok":
+            print("  Цепочка обычных парсеров завершилась ошибкой — пробуем Apify Xquik")
+            apify_result = fetch_tweets_with_apify_fallback(
+                keywords=STEP1_KEYWORDS, from_accounts=None, limit=STEP1_LIMIT
+            )
+            if apify_result.get("status") == "ok":
+                tweets = merge_twitter_results(tweets, apify_result.get("tweets") or [])
 
     # Публикуем от самого старого к самому новому.
     tweets = sort_twitter_items_oldest_first(tweets)
@@ -10623,7 +10801,8 @@ def step3_twitter_accounts(published: set) -> set:
         public_result = {"status": "ok"}
 
     # Прежние авторизованные способы сохраняются последними в цепочке.
-    if public_result.get("status") != "ok" and SCWEET_AUTH_TOKEN:
+    parser_status = public_result.get("status", "fetch_error")
+    if parser_status != "ok" and SCWEET_AUTH_TOKEN:
         print("  FxTwitter, Syndication и RSSHub недоступны — пробуем Scweet")
         scweet_result = fetch_tweets_with_fallback(
             keywords=[],
@@ -10631,7 +10810,16 @@ def step3_twitter_accounts(published: set) -> set:
             limit=scan_limit,
         )
         check_scweet_zero_raw_alert("Шаг 3", ",".join(STEP3_ACCOUNTS), scweet_result)
+        parser_status = scweet_result.get("status", "fetch_error")
         tweets = merge_twitter_results(tweets, scweet_result.get("tweets") or [])
+
+    if parser_status != "ok":
+        print("  Цепочка обычных парсеров завершилась ошибкой — пробуем Apify Xquik")
+        apify_result = fetch_tweets_with_apify_fallback(
+            keywords=[], from_accounts=STEP3_ACCOUNTS, limit=scan_limit
+        )
+        if apify_result.get("status") == "ok":
+            tweets = merge_twitter_results(tweets, apify_result.get("tweets") or [])
 
     # Публикуем строго от самого старого к самому новому (в пределах 48 часов).
     tweets = sort_twitter_items_oldest_first(tweets)
