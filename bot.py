@@ -4758,6 +4758,68 @@ def translate_with_fallback(text: str) -> str | None:
     return None
 
 
+# ─────────────────────────────────────────────────────────────────────────
+# ТОРГОВЫЕ МАРКИ: если исходный текст — это только название бренда (плюс
+# эмодзи/ссылки/хэштеги/хэндлы), то ответ без кириллицы — НЕ ошибка перевода.
+# ─────────────────────────────────────────────────────────────────────────
+# Пример: твит «Louis Vuitton 🔥» → модель честно возвращает «Louis Vuitton»,
+# а _looks_translated_to_russian() раньше считала это непереведённым текстом
+# и пост уходил по цепочке до платного Gemini. Чтобы добавить бренд — впишите
+# его в список ниже или в переменную окружения BRAND_NAMES_EXTRA (через запятую).
+BRAND_NAMES: list[str] = [
+    "Louis Vuitton", "Gucci", "Prada", "Dior", "Chanel", "Balenciaga", "Versace",
+    "Armani", "Emporio Armani", "Hugo Boss", "Burberry", "Fendi", "Givenchy",
+    "Nike", "Adidas", "Puma", "New Balance", "Umbro", "Kappa", "Macron", "Joma",
+    "Under Armour", "Jordan", "Jordan Brand", "Reebok", "Lotto", "Hummel",
+    "Rolex", "Hublot", "TAG Heuer", "Audemars Piguet", "Cartier",
+    "Audi", "Mercedes-Benz", "Pepsi", "Coca-Cola", "Red Bull", "Spotify",
+    "Fanatics", "EA Sports", "Konami", "Panini",
+]
+BRAND_NAMES += [b.strip() for b in os.environ.get("BRAND_NAMES_EXTRA", "").split(",") if b.strip()]
+
+
+def _build_brand_re(names: list[str]) -> re.Pattern | None:
+    parts = sorted(
+        (re.escape(n.strip()).replace(r"\ ", r"[\s\-]*") for n in names if n and n.strip()),
+        key=len,
+        reverse=True,
+    )
+    if not parts:
+        return None
+    return re.compile(
+        r"(?<!\w)(?:" + "|".join(parts) + r")(?:['’]s)?(?!\w)",
+        flags=re.IGNORECASE,
+    )
+
+
+_BRAND_RE = _build_brand_re(BRAND_NAMES)
+
+
+def _is_brand_only_text(text: str) -> bool:
+    """True, если в тексте есть название торговой марки и больше нет ни одного
+    слова (кроме эмодзи, ссылок, хэндлов, служебных масок и «x»
+    между брендами). Такой текст переводить не нужно — оставляем как есть."""
+    if not text or not _BRAND_RE:
+        return False
+    t = re.sub(r"@@(?:AH|DNT)\d+@@", " ", text)
+    t = re.sub(r"https?://\S+|www\.\S+", " ", t)
+    t = _EMOJI_PATTERN.sub(" ", t)
+    t = re.sub(r"@\w+", " ", t)
+    t = t.replace("#", " ")  # «#LouisVuitton» → бренд ищем и внутри хэштега
+    found = False
+
+    def _sub(_m: re.Match) -> str:
+        nonlocal found
+        found = True
+        return " "
+
+    t = _BRAND_RE.sub(_sub, t)
+    if not found:
+        return False
+    t = re.sub(r"(?<!\w)[xX×](?!\w)", " ", t)
+    return not re.search(r"[^\W\d_]", t, flags=re.UNICODE)
+
+
 def _looks_translated_to_russian(original: str, translated: str) -> bool:
     """Грубая проверка: убеждаемся, что результат содержит кириллицу,
     а не просто вернувшийся исходный (английский/испанский/etc.) текст.
@@ -4768,6 +4830,13 @@ def _looks_translated_to_russian(original: str, translated: str) -> bool:
     """
     if not translated:
         return False
+
+    # Исходник — только название торговой марки (Louis Vuitton и т.п.), и
+    # модель вернула тоже только марку: это не «непереведённый текст», а
+    # корректный результат — оставляем без перевода.
+    if _is_brand_only_text(original) and _is_brand_only_text(translated):
+        print("  Перевод не требуется: текст — название торговой марки, оставляем как есть")
+        return True
 
     cyrillic_count = len(re.findall(r"[а-яА-ЯёЁ]", translated))
     latin_count = len(re.findall(r"[a-zA-Z]", translated))
