@@ -4,8 +4,9 @@ NicoPaz Telegram Bot
 STEP 1: Twitter по ключевым словам  -> Gemini + OpenRouter -> Telegram
 STEP 2: Instagram через Apify               -> Gemini -> Telegram
 STEP 3: Twitter-аккаунты                   -> Gemini + OpenRouter -> Telegram
+STEP 5: API-Football                       -> SVG-карточки -> Telegram
 
-Запуск: python bot.py --step 1|2|3|4
+Запуск: python bot.py --step 1|2|3|4|5
 """
 
 import argparse
@@ -11332,14 +11333,14 @@ def step4_instagram_hashtags(published: set) -> set:
     return published
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--step", type=int, required=True, choices=[1, 2, 3, 4])
+    parser.add_argument("--step", type=int, required=True, choices=[1, 2, 3, 4, 5])
     args = parser.parse_args()
 
     print(f"▶ Шаг {args.step} | {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
     published_state_exists = Path(PUBLISHED_FILE).exists()
     published = load_published()
     print(f"  Уже опубликовано ID в кэше: {len(published)}")
-    if REQUIRE_PUBLISHED_CACHE and not published_state_exists:
+    if args.step != 5 and REQUIRE_PUBLISHED_CACHE and not published_state_exists:
         print(
             "  published_ids.json не восстановлен — запуск остановлен, "
             "чтобы не опубликовать дубли."
@@ -11355,6 +11356,9 @@ def main():
         step3_twitter_accounts(published)
     elif args.step == 4:
         step4_instagram_hashtags(published)
+    elif args.step == 5:
+        from football_step import run_football_step
+        run_football_step()
 
     ensure_state_files(published)
     print("\n✓ Готово.")
