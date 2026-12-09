@@ -1,0 +1,58 @@
+name: Step 5 - API-Football
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: step5-football-${{ github.repository }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  FOOTBALL_STATE_FILE: football_state.json
+  FOOTBALL_ASSETS_DIR: assets
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install football step dependencies
+        run: python -m pip install --disable-pip-version-check requests CairoSVG
+
+      - name: Restore football state and image cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            football_state.json
+            assets/
+          key: step5-football-state-${{ github.run_id }}
+          restore-keys: |
+            step5-football-state-
+
+      - name: Run football step
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
+          FOOTBALL_PLAYER_TAG: ${{ vars.FOOTBALL_PLAYER_TAG }}
+          FOOTBALL_PLAYER_ID: ${{ vars.FOOTBALL_PLAYER_ID }}
+        run: python bot.py --step 5
+
+      - name: Save football state and image cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            football_state.json
+            assets/
+          key: step5-football-state-${{ github.run_id }}
