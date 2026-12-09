@@ -2,3 +2,22 @@ requests
 scweet
 curl_cffi
 playwright
+# Цепочка запасных путей для Шагов 1 и 3: twscrape -> twifork -> Scweet
+# (fetch_tweets_with_fallback в bot.py). Обе читают те же секреты
+# SCWEET_AUTH_TOKEN/SCWEET_CT0, отдельных не нужно.
+twscrape
+# ВАЖНО: это форк twikit (unclecode/twikit) с патчами под изменения X
+# 2026 года — импортируется как обычный `twikit`. Держите в файле ТОЛЬКО
+# эту строку, а не обычный `pip install twikit` — если обе строки
+# окажутся в requirements.txt одновременно, pip поставит то, что идёт
+# последним, и будет неясно, какая версия реально используется.
+git+https://github.com/unclecode/twikit.git
+# Подстраховка: если когда-нибудь понадобится путь без SCWEET_CT0 (Scweet
+# сам добывает ct0 из auth_token), для этого нужен headless-браузер через
+# nodriver. Без этого пакета такой bootstrap падает с "missing_csrf" ещё до
+# проверки самого токена. Основной путь — задавать SCWEET_CT0 напрямую
+# (см. step1.yml/step3.yml), это остаётся просто подстраховкой.
+nodriver
+pymorphy3
+pymorphy3-dicts-ru
+CairoSVG
