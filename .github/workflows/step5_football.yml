@@ -1,4 +1,4 @@
-name: Step 5 - API-Football
+name: Step 5 - SofaScore Football
 
 on:
   workflow_dispatch:
@@ -10,11 +10,6 @@ concurrency:
   group: step5-football-${{ github.repository }}
   cancel-in-progress: false
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  FOOTBALL_STATE_FILE: football_state.json
-  FOOTBALL_ASSETS_DIR: assets
-
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -25,34 +20,44 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements.txt
 
-      - name: Install football step dependencies
-        run: python -m pip install --disable-pip-version-check requests CairoSVG
+      - name: Install dependencies
+        run: pip install -r requirements.txt
 
-      - name: Restore football state and image cache
+      - name: Restore football state and images
+        id: restore
         uses: actions/cache/restore@v4
         with:
           path: |
             football_state.json
-            assets/
-          key: step5-football-state-${{ github.run_id }}
-          restore-keys: |
-            step5-football-state-
+            assets/teams
+            assets/players
+          key: step5-football-${{ github.run_id }}
+          restore-keys: step5-football-
 
       - name: Run football step
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
-          FOOTBALL_PLAYER_TAG: ${{ vars.FOOTBALL_PLAYER_TAG }}
-          FOOTBALL_PLAYER_ID: ${{ vars.FOOTBALL_PLAYER_ID }}
+          FOOTBALL_DATA_PROVIDER: ${{ vars.FOOTBALL_DATA_PROVIDER || 'sofascore' }}
+          SOFASCORE_PLAYER_ID: ${{ vars.SOFASCORE_PLAYER_ID }}
+          SOFASCORE_TEAM_ID: ${{ vars.SOFASCORE_TEAM_ID }}
+          SOFASCORE_APIFY_FALLBACK_ENABLED: ${{ vars.SOFASCORE_APIFY_FALLBACK_ENABLED || '1' }}
+          SOFASCORE_APIFY_MAX_CHARGE_USD: ${{ vars.SOFASCORE_APIFY_MAX_CHARGE_USD || '0.05' }}
+          APIFY_POOL_URL: ${{ secrets.APIFY_POOL_URL }}
+          APIFY_POOL_SECRET: ${{ secrets.APIFY_POOL_SECRET }}
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          APIFY_MAX_TOTAL_CHARGE_USD: ${{ secrets.APIFY_MAX_TOTAL_CHARGE_USD }}
         run: python bot.py --step 5
 
-      - name: Save football state and image cache
+      - name: Save football state and images
         if: always()
         uses: actions/cache/save@v4
         with:
           path: |
             football_state.json
-            assets/
-          key: step5-football-state-${{ github.run_id }}
+            assets/teams
+            assets/players
+          key: step5-football-${{ github.run_id }}
