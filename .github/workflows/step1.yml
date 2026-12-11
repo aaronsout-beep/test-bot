@@ -100,8 +100,9 @@ jobs:
           GEMINI_FREE_KEYS:    ${{ secrets.GEMINI_FREE_KEYS }}
           GEMINI_QUOTA_URL:    ${{ secrets.GEMINI_QUOTA_URL }}
           GEMINI_QUOTA_SECRET: ${{ secrets.GEMINI_QUOTA_SECRET }}
-          GEMINI_FREE_MODEL:   ${{ vars.GEMINI_FREE_MODEL }}
+          GEMINI_FREE_MODEL:   ${{ vars.GEMINI_FREE_MODEL || 'gemini-3.5-flash-lite' }}
           GEMINI_FREE_OPS:     ${{ vars.GEMINI_FREE_OPS }}
+          BRAND_NAMES_EXTRA:   ${{ vars.BRAND_NAMES_EXTRA }}
         run: python bot.py --step 1
 
       - name: Save state
