@@ -7237,8 +7237,15 @@ def _save_rag_example(bad: str, good: str, tag: str = "auto") -> None:
 # ОТПРАВКА В TELEGRAM
 # ════════════════════════════════════════════════════════════
 
+# Текст последней ошибки Telegram API — нужен, чтобы после неудачной отправки
+# понять, стоит ли перекодировать фото и пробовать ещё раз (IMAGE_PROCESS_FAILED).
+_LAST_TG_ERROR = ""
+
+
 def log_tg_error(method: str, res: dict):
+    global _LAST_TG_ERROR
     if not res.get("ok"):
+        _LAST_TG_ERROR = str(res.get("description") or res)
         print(f"  Telegram ошибка {method}: {res.get('description')} | {res}")
 
 
@@ -8207,6 +8214,85 @@ def compress_video(path: Path) -> Path:
         return path if size > VIDEO_SIZE_LIMIT else _faststart_remux(path)
 
 
+# ════════════════════════════════════════════════════════════
+# ФОТО: диагностика и перекодирование в JPEG при IMAGE_PROCESS_FAILED
+# ════════════════════════════════════════════════════════════
+# Telegram иногда отклоняет фото из медиагруппы с «IMAGE_PROCESS_FAILED»
+# (файл не картинка / нестандартный формат / CMYK / слишком большие размеры).
+# Тогда один раз перекодируем фото в обычный RGB-JPEG и повторяем отправку.
+TELEGRAM_PHOTO_MAX_SUM_SIDES = 9500  # лимит Bot API: ширина + высота <= 10000
+
+
+def describe_photo(path: Path) -> str:
+    """Короткое описание картинки для лога: реальный формат, размеры, режим."""
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            return f"формат={im.format}, {im.width}x{im.height}, режим={im.mode}"
+    except Exception as e:
+        try:
+            head = Path(path).read_bytes()[:12]
+        except Exception:
+            head = b""
+        return f"НЕ КАРТИНКА ({type(e).__name__}), первые байты={head!r}"
+
+
+def reencode_photo_to_jpeg(path: Path) -> Path | None:
+    """Перекодирует фото в RGB-JPEG (EXIF-поворот, белый фон под прозрачность,
+    ограничение размеров). Возвращает новый путь или None, если файл не картинка."""
+    try:
+        from PIL import Image, ImageOps
+    except Exception as e:
+        print(f"  Pillow недоступен — перекодировать фото нельзя: {e}")
+        return None
+    try:
+        with Image.open(path) as im:
+            im = ImageOps.exif_transpose(im)
+            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                im = bg
+            else:
+                im = im.convert("RGB")
+            total = im.width + im.height
+            if total > TELEGRAM_PHOTO_MAX_SUM_SIDES:
+                k = TELEGRAM_PHOTO_MAX_SUM_SIDES / total
+                im = im.resize((max(1, int(im.width * k)), max(1, int(im.height * k))), Image.Resampling.LANCZOS)
+            out = Path(path).with_name(Path(path).stem + "_re.jpg")
+            im.save(out, "JPEG", quality=90, optimize=True)
+        return out
+    except Exception as e:
+        print(f"  Перекодировать {Path(path).name} не удалось: {e}")
+        return None
+
+
+def retry_chunk_with_reencoded_photos(chunk: list, caption: str) -> bool:
+    """Повтор отправки группы после IMAGE_PROCESS_FAILED: все фото → JPEG.
+    Файлы, которые не открываются как картинка, выбрасываются из группы."""
+    print("  IMAGE_PROCESS_FAILED — перекодируем фото в JPEG и пробуем ещё раз")
+    fixed = []
+    for item in chunk:
+        if item["type"] != "photo":
+            fixed.append(item)
+            continue
+        new_path = reencode_photo_to_jpeg(item["path"])
+        if new_path is None:
+            print(f"  Фото {item['path'].name} не открывается как картинка — исключаем из поста")
+            item["dropped"] = True  # общий downloaded почистит вызывающий код
+            item["path"].unlink(missing_ok=True)
+            continue
+        item["path"] = new_path  # downloaded и chunk делят одни и те же dict-ы → кросспост тоже возьмёт JPEG
+        fixed.append(item)
+    if not fixed:
+        return False
+    global _LAST_TG_ERROR
+    _LAST_TG_ERROR = ""
+    ok = send_single_media(fixed[0], caption) if len(fixed) == 1 else send_media_group(fixed, caption)
+    print("  Повторная отправка после перекодирования: " + ("успешно" if ok else "не удалась"))
+    return ok
+
+
 def send_single_media(downloaded: dict, caption: str) -> bool:
     method = "sendVideo" if downloaded["type"] == "video" else "sendPhoto"
     field = "video" if downloaded["type"] == "video" else "photo"
@@ -8712,6 +8798,10 @@ def send_to_telegram(
         _trace_finalize_and_log(full_text)
         return None
 
+    for item in downloaded:
+        if item["type"] == "photo":
+            print(f"  Фото {item['path'].name}: {describe_photo(item['path'])}")
+
     # Сжимаем видео больше 40 MB
     for item in downloaded:
         if item["type"] == "video":
@@ -8805,10 +8895,17 @@ def send_to_telegram(
             chunk_bytes = sum(it["path"].stat().st_size for it in chunk)
             print(f"  Группа {chunk_index + 1}/{len(chunks)}: {len(chunk)} файлов, {chunk_bytes // (1024*1024)} MB")
             chunk_caption = caption if chunk_index == 0 else trailing_caption
+            global _LAST_TG_ERROR
+            _LAST_TG_ERROR = ""
             if len(chunk) == 1:
                 chunk_ok = send_single_media(chunk[0], chunk_caption)
             else:
                 chunk_ok = send_media_group(chunk, chunk_caption)
+            if (not chunk_ok and "IMAGE_PROCESS_FAILED" in _LAST_TG_ERROR
+                    and any(it["type"] == "photo" for it in chunk)):
+                chunk_ok = retry_chunk_with_reencoded_photos(chunk, chunk_caption)
+                # выброшенные «не картинки» не должны уйти в кросспост (VK/Max)
+                downloaded[:] = [it for it in downloaded if not it.get("dropped")]
             if not chunk_ok:
                 sent_ok = False
                 print("  Медиа не отправилось — текстом не отправляем")
@@ -9740,6 +9837,66 @@ def fetch_tweets_with_fallback(
     return result
 
 
+def _twitter_video_group_key(url: str) -> str | None:
+    """Ключ «одного и того же» видео среди вариантов качества video.twimg.com.
+
+    У одного видео в твите бывает несколько файлов (разное разрешение/битрейт,
+    иногда отдельные аудиодорожки); у всех них в пути одинаковый числовой id
+    (…/ext_tw_video/<id>/… или …/amplify_video/<id>/…). Для GIF
+    (…/tweet_video/NAME.mp4) ключом служит имя файла. Не twimg-ссылка → None.
+    """
+    path = re.sub(r"[?#].*$", "", url or "")
+    m = re.search(r"/(?:ext_tw_video|amplify_video|dm_video|xcom_video)(?:_thumb)?/(\d+)/", path)
+    if m:
+        return m.group(1)
+    m = re.search(r"/tweet_video/([^/.]+)\.", path)
+    if m:
+        return "gif:" + m.group(1)
+    return None
+
+
+def _twitter_video_variant_score(url: str) -> tuple:
+    """Чем больше — тем лучше вариант: сначала площадь кадра по «WxH» в пути,
+    затем mp4 предпочтительнее плейлистов, аудиодорожки — в самом конце."""
+    path = re.sub(r"[?#].*$", "", url or "").lower()
+    m = re.search(r"/(\d{2,5})x(\d{2,5})/", path)
+    area = int(m.group(1)) * int(m.group(2)) if m else 0
+    is_audio_only = "/aud/" in path or "mp4a" in path
+    is_mp4 = path.endswith(".mp4")
+    return (not is_audio_only, is_mp4, area)
+
+
+def dedupe_twitter_video_variants(media_items: list) -> list:
+    """Оставляет по одному лучшему варианту на каждое видео твита.
+
+    Apify-актор отдаёт в videoUrls ВСЕ варианты качества одного ролика; без этого
+    бот публиковал один и тот же ролик в 5–7 копиях. Разные видео одного твита
+    (разные id) сохраняются, фото не затрагиваются, порядок — по первому
+    появлению видео.
+    """
+    best: dict = {}
+    for item in media_items:
+        key = _twitter_video_group_key(item.get("url", "")) if item.get("type") == "video" else None
+        if key is None:
+            continue
+        cur = best.get(key)
+        if cur is None or _twitter_video_variant_score(item["url"]) > _twitter_video_variant_score(cur["url"]):
+            best[key] = item
+
+    result, seen = [], set()
+    for item in media_items:
+        key = _twitter_video_group_key(item.get("url", "")) if item.get("type") == "video" else None
+        if key is None:
+            result.append(item)
+        elif key not in seen:
+            seen.add(key)
+            result.append(best[key])
+    dropped = len(media_items) - len(result)
+    if dropped > 0:
+        print(f"  Видео: отброшено {dropped} дублей (варианты качества одного ролика)")
+    return result
+
+
 def _apify_twitter_media_items(row: dict) -> list:
     """Convert Xquik's flat/rich media fields into the bot's media contract."""
     media_items = []
@@ -9785,7 +9942,7 @@ def _apify_twitter_media_items(row: dict) -> list:
                 if entry.get(key):
                     add_urls(entry[key], media_type)
 
-    return media_items[:10]
+    return dedupe_twitter_video_variants(media_items)[:10]
 
 
 def fetch_tweets_with_apify_fallback(
