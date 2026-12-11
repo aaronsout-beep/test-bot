@@ -79,6 +79,8 @@ jobs:
           TRANSLATION_ENABLED:                ${{ vars.TRANSLATION_ENABLED || '1' }}
           REQUIRE_PUBLISHED_CACHE:            ${{ vars.ALLOW_EMPTY_STATE == '1' && '0' || '1' }}
           APIFY_TOKEN:                        ${{ secrets.APIFY_TOKEN }}
+          APIFY_POOL_URL:                     ${{ secrets.APIFY_POOL_URL }}
+          APIFY_POOL_SECRET:                  ${{ secrets.APIFY_POOL_SECRET }}
           STEP2_INSTAGRAM_ACCOUNTS:           ${{ secrets.STEP2_INSTAGRAM_ACCOUNTS }}
           APIFY_BASE_URL:                     ${{ secrets.APIFY_BASE_URL }}
           APIFY_INSTAGRAM_ACTOR:              ${{ secrets.APIFY_INSTAGRAM_ACTOR }}
@@ -112,8 +114,9 @@ jobs:
           GEMINI_FREE_KEYS:    ${{ secrets.GEMINI_FREE_KEYS }}
           GEMINI_QUOTA_URL:    ${{ secrets.GEMINI_QUOTA_URL }}
           GEMINI_QUOTA_SECRET: ${{ secrets.GEMINI_QUOTA_SECRET }}
-          GEMINI_FREE_MODEL:   ${{ vars.GEMINI_FREE_MODEL }}
+          GEMINI_FREE_MODEL:   ${{ vars.GEMINI_FREE_MODEL || 'gemini-3.5-flash-lite' }}
           GEMINI_FREE_OPS:     ${{ vars.GEMINI_FREE_OPS }}
+          BRAND_NAMES_EXTRA:   ${{ vars.BRAND_NAMES_EXTRA }}
         run: python bot.py --step 2
 
       - name: Save state
