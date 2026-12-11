@@ -157,18 +157,38 @@ class SofaScore:
         if endpoint == "players":
             pid = params.get("id") or os.environ.get("SOFASCORE_PLAYER_ID", "").strip()
             if pid:
+                actor_row = {}
                 try:
                     payload = self._direct(f"player/{pid}", ttl, force)
                     player = payload.get("player") or payload
                 except FootballAPIError:
-                    rows = self._actor({"mode": "player", "playerId": int(pid), "maxItems": 3})
-                    player = next((r.get("player") or r for r in rows if r.get("kind") == "player"), {})
+                    player = {}
                 team = player.get("team") or {}
-                team_id = team.get("id") or os.environ.get("SOFASCORE_TEAM_ID", "").strip()
+                team = team if isinstance(team, dict) else {}
+                team_id = player.get("teamId") or team.get("id")
+                team_name = player.get("teamName") or team.get("name")
+                manual_team_id = os.environ.get("SOFASCORE_TEAM_ID", "").strip()
+                if not team_id and not manual_team_id and self.apify_enabled and self._apify_configured():
+                    try:
+                        rows = self._actor({"mode": "player", "playerId": int(pid), "maxItems": 1})
+                        actor_row = next((r for r in rows if r.get("kind") == "player"), {})
+                        actor_player = actor_row.get("player") or {}
+                        actor_team = actor_player.get("team") or actor_row.get("team") or {}
+                        actor_team = actor_team if isinstance(actor_team, dict) else {}
+                        team_id = (actor_player.get("teamId") or actor_row.get("teamId")
+                                   or actor_team.get("id"))
+                        team_name = (actor_player.get("teamName") or actor_row.get("teamName")
+                                     or actor_team.get("name"))
+                        player = actor_player or player
+                    except FootballAPIError:
+                        # The optional manual override below still lets the
+                        # operator recover if the Actor has no credit/token.
+                        pass
+                team_id = team_id or manual_team_id
                 if not team_id:
-                    raise FootballAPIError("Не найден клуб игрока. Задайте SOFASCORE_TEAM_ID из URL страницы клуба SofaScore.")
+                    raise FootballAPIError("Не удалось определить текущий клуб по профилю игрока SofaScore. Проверьте SOFASCORE_PLAYER_ID или задайте необязательный SOFASCORE_TEAM_ID как ручной override.")
                 return [{"player": {"id": player.get("id") or pid, "name": player.get("name") or player.get("shortName")},
-                         "statistics": [{"team": {"id": team_id, "name": team.get("name")},
+                         "statistics": [{"team": {"id": team_id, "name": team_name},
                                          "league": {"season": datetime.now().year}}]}]
             query = params.get("search") or os.environ.get("FOOTBALL_PLAYER_TAG", "").strip()
             if query:
