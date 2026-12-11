@@ -1,0 +1,339 @@
+"""SofaScore data adapter with an active-by-default Apify fallback.
+
+The adapter exposes the small API-Football-shaped interface used by football_step.py
+so the card generation logic can keep consuming one normalized event/player shape.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlencode
+
+import requests
+
+from api_football_provider import ASSETS, FootballAPIError, write_state
+
+BASE = "https://www.sofascore.com/api/v1"
+ACTOR = "rl1987/sofascore-api-scraper"
+
+
+def _event(raw):
+    """Convert native SofaScore or Actor event into the shape step 5 expects."""
+    if not isinstance(raw, dict):
+        return {}
+    native = raw.get("event") if isinstance(raw.get("event"), dict) else raw
+    home = native.get("homeTeam") or {}
+    away = native.get("awayTeam") or {}
+    home = home if isinstance(home, dict) else {}
+    away = away if isinstance(away, dict) else {}
+    tournament = native.get("tournament") or {}
+    tournament = tournament if isinstance(tournament, dict) else {}
+    unique = tournament.get("uniqueTournament") or {}
+    season = native.get("season") or {}
+    status = native.get("status") or {}
+    season = season if isinstance(season, dict) else {}
+    status = status if isinstance(status, dict) else {}
+    start = native.get("startTimestamp")
+    date = datetime.fromtimestamp(start, timezone.utc).isoformat() if start else native.get("date")
+    status_type = str(status.get("type") or native.get("statusType") or "").lower()
+    status_short = "NS" if status_type in {"notstarted", "not_started"} else (
+        "FT" if status_type in {"finished", "ended"} else "1H" if status_type in {"inprogress", "live"} else "TBD"
+    )
+    return {
+        "fixture": {"id": native.get("id"), "date": date,
+                    "status": {"short": status_short, "long": status.get("description") or native.get("statusDescription") or ""}},
+        "teams": {"home": {"id": home.get("id") or native.get("homeTeamId"),
+                             "name": home.get("name") or native.get("homeTeam"),
+                             "logo": home.get("logo")},
+                  "away": {"id": away.get("id") or native.get("awayTeamId"),
+                             "name": away.get("name") or native.get("awayTeam"),
+                             "logo": away.get("logo")}},
+        "league": {"id": unique.get("id") or tournament.get("id") or native.get("uniqueTournamentId"),
+                   "name": unique.get("name") or tournament.get("name") or native.get("tournament"),
+                   "season": season.get("year") or native.get("seasonYear"),
+                   "round": (native.get("roundInfo") or {}).get("name") or native.get("round")},
+        "venue": native.get("venue") or {},
+        "goals": {"home": (native.get("homeScore") or {}).get("current") if isinstance(native.get("homeScore"), dict) else native.get("homeScore"),
+                  "away": (native.get("awayScore") or {}).get("current") if isinstance(native.get("awayScore"), dict) else native.get("awayScore")},
+        "_native": native,
+    }
+
+
+class SofaScore:
+    def __init__(self, state):
+        self.state = state
+        self.state.setdefault("api_cache", {})
+        self.state.setdefault("api_usage", {"date": "", "count": 0})
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": "Mozilla/5.0 (compatible; BotFleetControl/1.0)", "Accept": "application/json"})
+        self.apify_pool_url = (os.environ.get("APIFY_POOL_URL") or "").strip().rstrip("/")
+        self.apify_pool_secret = (os.environ.get("APIFY_POOL_SECRET") or "").strip()
+        self.apify_token = (os.environ.get("APIFY_TOKEN") or "").strip()
+        # The fallback is active by default. Keep each Actor call small and
+        # bounded; the free Apify plan has a monthly spend limit/credit pool.
+        self.apify_enabled = os.environ.get("SOFASCORE_APIFY_FALLBACK_ENABLED", "1").strip() == "1"
+        self.apify_max_charge = (
+            os.environ.get("SOFASCORE_APIFY_MAX_CHARGE_USD", "").strip()
+            or os.environ.get("APIFY_MAX_TOTAL_CHARGE_USD", "").strip()
+            or "0.05"
+        )
+
+    def _cached(self, key, ttl, fetch, force=False):
+        now = time.time()
+        cached = self.state["api_cache"].get(key)
+        if not force and cached and now - cached.get("saved_at", 0) < ttl:
+            return cached.get("value")
+        value = fetch()
+        self.state["api_cache"][key] = {"saved_at": now, "value": value}
+        if len(self.state["api_cache"]) > 300:
+            oldest = sorted(self.state["api_cache"], key=lambda k: self.state["api_cache"][k].get("saved_at", 0))
+            for old in oldest[:len(oldest) - 250]:
+                self.state["api_cache"].pop(old, None)
+        write_state(self.state)
+        return value
+
+    def _direct(self, route, ttl=600, force=False):
+        key = "sofa:" + route
+        def fetch():
+            try:
+                response = self.session.get(BASE + "/" + route.lstrip("/"), timeout=20)
+                response.raise_for_status()
+                payload = response.json()
+                if isinstance(payload, dict) and payload.get("error"):
+                    raise FootballAPIError(f"SofaScore: {payload['error']}")
+                return payload if isinstance(payload, dict) else {}
+            except (requests.RequestException, ValueError) as exc:
+                raise FootballAPIError(f"Ошибка запроса SofaScore {route}: {exc}") from exc
+        try:
+            return self._cached(key, ttl, fetch, force)
+        except FootballAPIError:
+            if not self.apify_enabled or not self._apify_configured():
+                raise
+            raise
+
+    def _apify_configured(self):
+        if self.apify_pool_url:
+            return bool(self.apify_pool_secret)
+        return bool(self.apify_token)
+
+    def _actor(self, actor_input):
+        if not self.apify_enabled or not self._apify_configured():
+            raise FootballAPIError("Для резервного Apify-запроса настройте общий Apify pool (APIFY_POOL_URL и APIFY_POOL_SECRET) либо APIFY_TOKEN. Резерв можно отключить переменной SOFASCORE_APIFY_FALLBACK_ENABLED=0.")
+        key = "apify:" + json.dumps(actor_input, sort_keys=True)
+        def fetch():
+            actor_path = ACTOR.replace("/", "~")
+            if self.apify_pool_url:
+                url = f"{self.apify_pool_url}/v1/actors/{actor_path}/run-sync-get-dataset-items"
+                token = self.apify_pool_secret
+            else:
+                url = f"https://api.apify.com/v2/acts/{actor_path}/run-sync-get-dataset-items"
+                token = self.apify_token
+            params = {"format": "json", "clean": "1"}
+        # Apify accepts a hard per-run charge ceiling; default to five cents.
+            if self.apify_max_charge:
+                params["maxTotalChargeUsd"] = self.apify_max_charge
+            try:
+                response = requests.post(url, params=params, json=actor_input,
+                                         headers={"Authorization": "Bearer " + token,
+                                                  "Content-Type": "application/json"}, timeout=90)
+                response.raise_for_status()
+                result = response.json()
+                return result if isinstance(result, list) else []
+            except (requests.RequestException, ValueError) as exc:
+                raise FootballAPIError(f"Ошибка запуска резервного SofaScore Actor: {exc}") from exc
+        return self._cached(key, 900, fetch)
+
+    def _actor_events(self, mode, **kwargs):
+        rows = self._actor({"mode": mode, "sport": "football", "maxPages": 1,
+                            "maxItems": 10, "requestDelaySecs": 1, **kwargs})
+        return [_event(row) for row in rows if isinstance(row, dict) and row.get("kind") in {"event", "event_detail"}]
+
+    def get(self, endpoint, params=None, ttl=None, force=False):
+        params = params or {}
+        ttl = ttl or 600
+        if endpoint == "players":
+            pid = params.get("id") or os.environ.get("SOFASCORE_PLAYER_ID", "").strip()
+            if pid:
+                try:
+                    payload = self._direct(f"player/{pid}", ttl, force)
+                    player = payload.get("player") or payload
+                except FootballAPIError:
+                    rows = self._actor({"mode": "player", "playerId": int(pid), "maxItems": 3})
+                    player = next((r.get("player") or r for r in rows if r.get("kind") == "player"), {})
+                team = player.get("team") or {}
+                team_id = team.get("id") or os.environ.get("SOFASCORE_TEAM_ID", "").strip()
+                if not team_id:
+                    raise FootballAPIError("Не найден клуб игрока. Задайте SOFASCORE_TEAM_ID из URL страницы клуба SofaScore.")
+                return [{"player": {"id": player.get("id") or pid, "name": player.get("name") or player.get("shortName")},
+                         "statistics": [{"team": {"id": team_id, "name": team.get("name")},
+                                         "league": {"season": datetime.now().year}}]}]
+            query = params.get("search") or os.environ.get("FOOTBALL_PLAYER_TAG", "").strip()
+            if query:
+                try:
+                    payload = self._direct("search/all?" + urlencode({"q": query}), ttl, force)
+                    matches = payload.get("players", {}).get("results", [])
+                    if matches:
+                        exact = [x for x in matches if (x.get("player") or {}).get("name", "").casefold() == query.casefold()]
+                        entity = (exact or matches)[0].get("player") or (exact or matches)[0]
+                        return self.get("players", {"id": entity.get("id")}, ttl=ttl)
+                except FootballAPIError:
+                    pass
+                rows = self._actor({"mode": "search", "searchQuery": query, "searchEntityType": "players", "maxItems": 10})
+                found = [r for r in rows if r.get("kind") == "search_result" and r.get("resultType") == "player"]
+                if found:
+                    return self.get("players", {"id": found[0].get("entityId")}, ttl=ttl)
+            return []
+        if endpoint == "fixtures":
+            if params.get("id"):
+                row = self.fixture(params["id"], force=force)
+                return [row] if row else []
+            team_id = params.get("team")
+            span = "next" if params.get("next") else "last"
+            try:
+                payload = self._direct(f"team/{team_id}/events/{span}/0", ttl, force)
+                events = payload.get("events", [])
+                rows = [_event(e) for e in events]
+            except FootballAPIError:
+                rows = []
+            if not rows and self.apify_enabled:
+                rows = self._actor_events("team", teamId=int(team_id), entityEventsSpan=span, includeNearEvents=True)
+                for row in rows:
+                    native = row.get("_native") or {}
+                    row.setdefault("teams", {})
+                    if not row["teams"].get("home"):
+                        row["teams"]["home"] = {"id": native.get("homeTeamId"), "name": native.get("homeTeam")}
+            return rows
+        if endpoint == "fixtures/lineups":
+            try:
+                payload = self._direct(f"event/{params.get('fixture')}/lineups", ttl, force)
+                return self._lineups(payload)
+            except FootballAPIError:
+                rows = self._actor({"mode": "event_detail", "eventIds": [str(params.get("fixture"))],
+                                    "includeLineups": True, "includeIncidents": True, "maxItems": 3})
+                detail = next((r.get("event") or r for r in rows), {})
+                return self._lineups(detail.get("lineups") or {})
+        if endpoint == "fixtures/events":
+            try:
+                payload = self._direct(f"event/{params.get('fixture')}/incidents", ttl, force)
+                incidents = payload.get("incidents", [])
+            except FootballAPIError:
+                rows = self._actor({"mode": "event_detail", "eventIds": [str(params.get("fixture"))],
+                                    "includeIncidents": True, "maxItems": 3})
+                detail = next((r.get("event") or r for r in rows), {})
+                incidents = detail.get("incidents") or []
+            return [{"type": "goal" if str(i.get("incidentType") or i.get("type") or "").lower() in {"goal", "penalty"} else "card" if "card" in str(i.get("incidentType") or i.get("type") or "").lower() else str(i.get("incidentType") or i.get("type") or ""),
+                     "detail": i.get("incidentClass") or i.get("incidentType") or "", "time": {"elapsed": i.get("time")},
+                     "player": i.get("player") or {}, "assist": i.get("assist1") or i.get("assist") or {},
+                     "team": {"name": i.get("teamName") or i.get("teamSide") or ""}} for i in incidents]
+        if endpoint == "fixtures/players":
+            return self.get("fixtures/lineups", params, ttl=ttl, force=force)
+        if endpoint == "standings":
+            tournament = params.get("league")
+            try:
+                seasons = self._direct(f"unique-tournament/{tournament}/seasons", ttl, force).get("seasons", [])
+            except FootballAPIError:
+                seasons = []
+            season = next((s for s in seasons if str(s.get("year")) == str(params.get("season"))), seasons[0] if seasons else {})
+            if not season.get("id") and not self.apify_enabled:
+                return []
+            try:
+                if not season.get("id"):
+                    raise FootballAPIError("SofaScore season lookup failed")
+                table = self._direct(f"unique-tournament/{tournament}/season/{season['id']}/standings/total", ttl, force)
+                standings = table.get("standings", [])
+                table_rows = standings[0].get("rows") or [] if standings else []
+            except FootballAPIError:
+                actor_rows = self._actor({"mode": "standings", "uniqueTournamentId": int(tournament),
+                                          **({"seasonId": season["id"]} if season.get("id") else {}),
+                                          "standingsType": "total", "maxItems": 40})
+                table_rows = [{"position": r.get("position"), "points": r.get("points"), "matches": r.get("matches"),
+                               "wins": r.get("wins"), "draws": r.get("draws"), "losses": r.get("losses"),
+                               "scoresFor": r.get("scoresFor", 0), "scoresAgainst": r.get("scoresAgainst", 0),
+                               "team": {"id": r.get("teamId"), "name": r.get("teamName")}}
+                              for r in actor_rows if r.get("kind") == "standings_row"]
+            return [{"league": {"standings": [[{"rank": r.get("position"), "team": {"id": (r.get('team') or {}).get("id"), "name": (r.get('team') or {}).get("name")}, "points": r.get("points"), "all": {"played": r.get("matches"), "win": r.get("wins"), "draw": r.get("draws"), "lose": r.get("losses")}, "goalsDiff": (r.get("scoresFor") or 0) - (r.get("scoresAgainst") or 0)} for r in table_rows] ]}}] if table_rows else []
+        # SofaScore does not expose the API-Football equivalents needed for
+        # these optional enrichments. They remain empty and cards render the
+        # available match data without inventing predictions or injuries.
+        return []
+
+    @staticmethod
+    def _lineups(payload):
+        result = []
+        for side in ("home", "away"):
+            entry = payload.get(side) or {}
+            team = entry.get("team") or {}
+            people = []
+            for item in entry.get("players") or []:
+                player = item.get("player") or {}
+                raw_stats = item.get("statistics") or {}
+                if isinstance(raw_stats, list):
+                    raw_stats = raw_stats[0] if raw_stats else {}
+                player_row = {"player": {"id": player.get("id"), "name": player.get("name"),
+                                          "number": item.get("shirtNumber") or player.get("jerseyNumber")},
+                              "statistics": [{
+                                  "games": {"rating": raw_stats.get("rating"), "minutes": raw_stats.get("minutesPlayed") or raw_stats.get("minutes")},
+                                  "goals": {"total": raw_stats.get("goals"), "assists": raw_stats.get("goalAssist") or raw_stats.get("assists")},
+                                  "passes": {"key": raw_stats.get("keyPasses")},
+                                  "shots": {"total": raw_stats.get("totalShots") or raw_stats.get("shots"), "on": raw_stats.get("shotsOnTarget"), "blocked": raw_stats.get("blockedShots")},
+                                  "dribbles": {"success": raw_stats.get("successfulDribbles")},
+                                  "tackles": {"won": raw_stats.get("tackles"), "interceptions": raw_stats.get("interceptions")},
+                                  "touches": raw_stats.get("touches"),
+                              }]}
+                people.append(player_row)
+            start = [p for p, item in zip(people, entry.get("players") or []) if not item.get("substitute") and (item.get("position") or "") != "substitute"]
+            bench = [p for p, item in zip(people, entry.get("players") or []) if item.get("substitute") or (item.get("position") or "") == "substitute"]
+            result.append({"team": {"id": team.get("id"), "name": team.get("name"), "logo": team.get("logo")},
+                           "formation": entry.get("formation"), "startXI": start,
+                           "substitutes": bench, "players": people})
+        return result
+
+    def fixture(self, fixture_id, force=False):
+        try:
+            payload = self._direct(f"event/{fixture_id}", 60, force)
+            event = payload.get("event") or payload
+        except FootballAPIError:
+            rows = self._actor({"mode": "event_detail", "eventIds": [str(fixture_id)], "includeLineups": True,
+                                "includeIncidents": True, "includeStatistics": True, "maxItems": 3})
+            event = next((r.get("event") or r for r in rows if str(r.get("id")) == str(fixture_id)), None)
+            if not event:
+                raise
+        return _event(event)
+
+    def team_logo(self, team_id, url=None):
+        if not team_id:
+            return None
+        target = ASSETS / "teams" / f"sofascore_{int(team_id)}.png"
+        return self.download_image(f"{BASE}/team/{int(team_id)}/image", target)
+
+    def player_photo(self, player_id):
+        if not player_id:
+            return None
+        target = ASSETS / "players" / f"sofascore_{int(player_id)}.png"
+        return self.download_image(f"{BASE}/player/{int(player_id)}/image", target)
+
+    @staticmethod
+    def download_image(url, target):
+        target = Path(target)
+        for cached in (target, target.with_suffix(".jpg"), target.with_suffix(".png")):
+            if cached.exists() and cached.stat().st_size >= 128:
+                return cached
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+            response.raise_for_status()
+            if "image" not in response.headers.get("content-type", "").lower() or len(response.content) < 128:
+                return None
+            content_type = response.headers.get("content-type", "").lower()
+            if "jpeg" in content_type or "jpg" in content_type:
+                target = target.with_suffix(".jpg")
+            temp = target.with_suffix(target.suffix + ".tmp")
+            temp.write_bytes(response.content)
+            temp.replace(target)
+            return target
+        except requests.RequestException:
+            return None
+
