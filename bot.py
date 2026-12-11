@@ -3601,13 +3601,66 @@ def instagram_date_from_apify_post(post: dict) -> str:
         or post.get("takenAt")
         or post.get("takenAtTimestamp")
         or post.get("createdAt")
+        or post.get("taken_at")
+        or post.get("taken_at_timestamp")
+        or post.get("created_at")
+        or post.get("postedAt")
+        or post.get("publishedAt")
         or ""
     )
-    if isinstance(value, (int, float)):
+    # Время иногда приходит числом В ВИДЕ СТРОКИ ("1733950000"): раньше такая
+    # строка не разбиралась, и пост считался свежим. Превращаем её в число.
+    if isinstance(value, str) and re.fullmatch(r"\d{9,13}(?:\.\d+)?", value.strip()):
+        value = float(value.strip())
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
         if value > 10_000_000_000:
             value = value / 1000
-        return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
+        try:
+            return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            return ""
     return str(value or "")
+
+
+def _instagram_max_age_hours() -> float:
+    """Окно свежести Instagram-постов в часах. По умолчанию MAX_AGE_DAYS суток (48 ч).
+    Сузить можно переменной окружения INSTAGRAM_MAX_AGE_HOURS."""
+    raw = (os.environ.get("INSTAGRAM_MAX_AGE_HOURS") or "").strip()
+    try:
+        value = float(raw) if raw else MAX_AGE_DAYS * 24
+    except ValueError:
+        value = MAX_AGE_DAYS * 24
+    return value if value > 0 else MAX_AGE_DAYS * 24
+
+
+INSTAGRAM_MAX_AGE_HOURS = _instagram_max_age_hours()
+
+
+def instagram_post_datetime(post: dict) -> datetime | None:
+    return parse_datetime_utc(instagram_date_from_apify_post(post))
+
+
+def instagram_sort_key(post: dict) -> float:
+    """Ключ сортировки «по настоящему времени». Раньше сортировали СТРОКИ с датой,
+    а строки в разных форматах упорядочиваются неверно. Пост без даты — в самый конец."""
+    dt = instagram_post_datetime(post)
+    return dt.timestamp() if dt else 0.0
+
+
+def instagram_age_problem(post: dict) -> str | None:
+    """Возвращает причину, по которой пост нельзя публиковать, или None, если он свежий.
+
+    Пост БЕЗ даты (или с неразобранной датой) пропускаем: доказать, что он свежий,
+    нельзя, а старый пост в канале хуже, чем пропущенный.
+    """
+    raw_date = instagram_date_from_apify_post(post)
+    dt = parse_datetime_utc(raw_date)
+    if dt is None:
+        return f"дата не определена ({raw_date[:30]!r})" if raw_date else "дата не указана"
+    now = datetime.now(timezone.utc)
+    if (now - dt) > timedelta(hours=INSTAGRAM_MAX_AGE_HOURS):
+        return f"старше {INSTAGRAM_MAX_AGE_HOURS:g} ч ({dt.strftime('%Y-%m-%d %H:%M')} UTC)"
+    return None
 
 
 # ════════════════════════════════════════════════════════════
@@ -7927,6 +7980,44 @@ def media_items_reachable(media_items: list) -> bool:
     return False
 
 
+_HTML_LIKE_PREFIXES = (b"<!doctype", b"<html", b"<head", b"<body", b"<?xml", b"<svg", b"{", b"[", b"#extm3u")
+_MP4_BOX_TYPES = {b"ftyp", b"moov", b"mdat", b"free", b"wide", b"skip", b"pnot"}
+
+
+def media_file_looks_valid(path: Path, media_type: str) -> bool:
+    """Проверяет по первым байтам, что скачан настоящий файл, а не HTML/JSON.
+
+    Для фото дополнительно просим Pillow открыть файл. Для видео достаточно
+    сигнатуры контейнера (mp4/mov или webm/mkv).
+    """
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64)
+    except OSError:
+        return False
+    if not head:
+        return False
+    if head.lstrip().lower().startswith(_HTML_LIKE_PREFIXES):
+        return False
+
+    if media_type == "video":
+        return head[4:8] in _MP4_BOX_TYPES or head[:4] == b"\x1a\x45\xdf\xa3"
+
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            im.verify()
+        return True
+    except ImportError:
+        return (
+            head.startswith(b"\xff\xd8\xff") or head.startswith(b"\x89PNG\r\n\x1a\n")
+            or head[:6] in (b"GIF87a", b"GIF89a")
+            or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+        )
+    except Exception:
+        return False
+
+
 def download_media(url: str, media_type: str, index: int) -> Path | None:
     MEDIA_DIR.mkdir(exist_ok=True)
     try:
@@ -7940,6 +8031,10 @@ def download_media(url: str, media_type: str, index: int) -> Path | None:
         r.raise_for_status()
 
         content_type = r.headers.get("Content-Type", "")
+        if any(bad in content_type.lower() for bad in ("text/html", "application/json", "text/plain")):
+            print(f"  Ссылка ведёт не на файл (Content-Type={content_type}) — пропуск: {url}")
+            r.close()
+            return None
         ext = media_extension(media_type, content_type, url)
         path = MEDIA_DIR / f"media_{int(time.time())}_{index}{ext}"
 
@@ -7952,6 +8047,16 @@ def download_media(url: str, media_type: str, index: int) -> Path | None:
 
         if total < 1024:
             print(f"  Медиа слишком маленькое ({total} байт): {url}")
+            path.unlink(missing_ok=True)
+            return None
+
+        if not media_file_looks_valid(path, media_type):
+            try:
+                head = path.read_bytes()[:12]
+            except OSError:
+                head = b""
+            kind = "видеофайл" if media_type == "video" else "файл-картинка"
+            print(f"  Скачан не {kind} (первые байты={head!r}) — отбрасываем: {url}")
             path.unlink(missing_ok=True)
             return None
 
@@ -9025,7 +9130,18 @@ def sort_twitter_items_oldest_first(items: list) -> list:
 
 
 # Окно обработки твитов совпадает с фильтром is_too_old (MAX_AGE_DAYS суток).
-TWITTER_MAX_AGE_HOURS = MAX_AGE_DAYS * 24
+def _twitter_max_age_hours() -> float:
+    """Окно свежести твитов в часах. По умолчанию MAX_AGE_DAYS суток (48 ч).
+    Можно сузить без правки кода: переменная окружения TWITTER_MAX_AGE_HOURS."""
+    raw = (os.environ.get("TWITTER_MAX_AGE_HOURS") or "").strip()
+    try:
+        value = float(raw) if raw else MAX_AGE_DAYS * 24
+    except ValueError:
+        value = MAX_AGE_DAYS * 24
+    return value if value > 0 else MAX_AGE_DAYS * 24
+
+
+TWITTER_MAX_AGE_HOURS = _twitter_max_age_hours()
 # Постраничная выгрузка ленты FxTwitter: размер страницы и предохранитель
 # от бесконечного цикла (50 * 20 = до 1000 публикаций на аккаунт).
 TWITTER_FETCH_PAGE_SIZE = 50
@@ -9038,6 +9154,30 @@ def twitter_item_is_recent(item: dict, max_age_hours: float = TWITTER_MAX_AGE_HO
     if dt is None:
         return True
     return (datetime.now(timezone.utc) - dt) <= timedelta(hours=max_age_hours)
+
+
+def twitter_item_is_too_old(item: dict, max_age_hours: float | None = None) -> bool:
+    """True, если твит старше окна свежести.
+
+    Смотрим на ДВЕ даты и считаем твит старым, если старой оказалась любая:
+      1) pub_date из источника;
+      2) время создания, зашитое в сам ID твита (snowflake) — оно не зависит
+         от того, отдал ли парсер дату и в каком формате.
+    Раньше при пустой или неразобранной pub_date твит считался свежим
+    (is_too_old возвращает False), и старый пост проходил в канал.
+    """
+    limit = timedelta(hours=max_age_hours or TWITTER_MAX_AGE_HOURS)
+    now = datetime.now(timezone.utc)
+    dates = []
+    if isinstance(item, dict):
+        published = parse_datetime_utc(item.get("pub_date", ""))
+        if published:
+            dates.append(published)
+        from_id = twitter_snowflake_datetime(item.get("post_id", ""))
+        # ID не твитовый (маленькое число) даст дату 2010 года — такое игнорируем.
+        if from_id and from_id.year >= 2015 and from_id <= now + timedelta(days=1):
+            dates.append(from_id)
+    return any((now - d) > limit for d in dates)
 
 
 def filter_recent_twitter_items(items: list, label: str = "") -> list:
@@ -9897,6 +10037,46 @@ def dedupe_twitter_video_variants(media_items: list) -> list:
     return result
 
 
+_TWITTER_PAGE_HOSTS = {
+    "x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com",
+    "t.co", "fxtwitter.com", "vxtwitter.com", "fixupx.com", "nitter.net",
+}
+_MEDIA_FILE_EXT_RE = re.compile(r"\.(?:jpe?g|png|webp|gif|mp4|mov|m4v|webm)(?:[?#]|$)", re.I)
+
+
+def is_direct_twitter_media_url(url: str) -> bool:
+    """True только для прямой ссылки на ФАЙЛ (картинку/видео).
+
+    Ссылки на страницу твита (x.com/.../status/ID/photo/1, короткие t.co)
+    отдают HTML. Бот скачивал их как «второй файл» и пытался отправить
+    в Telegram как фото/видео — отсюда IMAGE_PROCESS_FAILED и «moov atom not found».
+    """
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host or host in _TWITTER_PAGE_HOSTS:
+        return False
+    if host.endswith("twimg.com"):
+        return True
+    return bool(_MEDIA_FILE_EXT_RE.search(url)) or "format=" in (parsed.query or "")
+
+
+def _dedupe_twitter_photo_variants(media_items: list) -> list:
+    """Одна и та же фотография pbs.twimg.com/media/<id> в разных размерах — берём один раз."""
+    seen, result = set(), []
+    for item in media_items:
+        if item.get("type") == "photo":
+            m = re.search(r"pbs\.twimg\.com/media/([A-Za-z0-9_-]+)", item.get("url", ""))
+            if m:
+                if m.group(1) in seen:
+                    continue
+                seen.add(m.group(1))
+        result.append(item)
+    return result
+
+
 def _apify_twitter_media_items(row: dict) -> list:
     """Convert Xquik's flat/rich media fields into the bot's media contract."""
     media_items = []
@@ -9906,7 +10086,9 @@ def _apify_twitter_media_items(row: dict) -> list:
             url = value.strip()
             if url.startswith("//"):
                 url = "https:" + url
-            if re.match(r"^https?://", url, flags=re.I):
+            if re.match(r"^https?://", url, flags=re.I) and not is_direct_twitter_media_url(url):
+                print(f"  Apify: ссылка не на файл (страница/t.co) — пропущена: {url[:100]}")
+            elif re.match(r"^https?://", url, flags=re.I):
                 resolved_type = "video" if media_type == "video" or is_twitter_video_url(url) else "photo"
                 add_media_item(media_items, url, resolved_type)
         elif isinstance(value, (list, tuple)):
@@ -9938,10 +10120,18 @@ def _apify_twitter_media_items(row: dict) -> list:
                     best = max(video_candidates, key=lambda v: int(v.get("bitrate") or 0))
                     add_urls(best.get("url"), "video")
                     continue
-            for key in ("url", "mediaUrl", "media_url", "mediaUrlHttps", "media_url_https", "videoUrl", "video_url"):
+            # Берём ПЕРВУЮ рабочую ссылку на файл и останавливаемся. Поле "url"
+            # в данных X — это короткая t.co-ссылка на страницу твита, поэтому
+            # оно стоит последним (и всё равно отсекается is_direct_twitter_media_url).
+            for key in ("mediaUrlHttps", "media_url_https", "mediaUrl", "media_url",
+                        "videoUrl", "video_url", "url"):
                 if entry.get(key):
+                    before = len(media_items)
                     add_urls(entry[key], media_type)
+                    if len(media_items) > before:
+                        break
 
+    media_items = _dedupe_twitter_photo_variants(media_items)
     return dedupe_twitter_video_variants(media_items)[:10]
 
 
@@ -10043,6 +10233,7 @@ def fetch_tweets_with_apify_fallback(
             "media_items": media_items,
         })
 
+    tweets = [tw for tw in tweets if not twitter_item_is_too_old(tw)]
     tweets = sort_twitter_items_newest_first(tweets)
     print(f"  Apify Xquik: строк={raw_count}, подходящих твитов с медиа={len(tweets)}")
     return result(tweets=tweets, raw_count=raw_count, status="ok")
@@ -10812,8 +11003,8 @@ def step1_twitter_keywords(published: set) -> set:
             print(f"  Дубль ({dup[:80]}) — пропуск")
             continue
 
-        if is_too_old(pub_date):
-            print(f"  Старый пост ({pub_date[:16]}) — пропуск")
+        if is_too_old(pub_date) or twitter_item_is_too_old(tw):
+            print(f"  Старый пост ({pub_date[:16] or str(post_id)[:19]}) — пропуск")
             continue
 
         if not raw:
@@ -10903,7 +11094,7 @@ def step2_instagram(published: set) -> set:
     # посты из-за того что Apify вернул их не в том порядке
     posts = sorted(
         posts,
-        key=lambda p: instagram_date_from_apify_post(p),
+        key=instagram_sort_key,
         reverse=True,
     )
 
@@ -10924,8 +11115,9 @@ def step2_instagram(published: set) -> set:
             continue
 
         pub_date = instagram_date_from_apify_post(post)
-        if is_too_old(pub_date):
-            print(f"  Старый Instagram-пост ({pub_date[:16]}) — пропуск")
+        age_problem = instagram_age_problem(post)
+        if age_problem:
+            print(f"  Instagram-пост пропущен: {age_problem}")
             continue
 
         media_items = instagram_media_from_apify_post(post)
@@ -11039,7 +11231,13 @@ def step3_twitter_accounts(published: set) -> set:
         if apify_result.get("status") == "ok":
             tweets = merge_twitter_results(tweets, apify_result.get("tweets") or [])
 
-    # Публикуем строго от самого старого к самому новому (в пределах 48 часов).
+    # Публикуем строго от самого старого к самому новому (в пределах окна свежести).
+    # Сначала выбрасываем всё, что старше окна: так строка «К обработке» ниже
+    # показывает реальное число подходящих твитов, а не всё, что вернул парсер.
+    _before_age_filter = len(tweets)
+    tweets = [tw for tw in tweets if not twitter_item_is_too_old(tw)]
+    if len(tweets) != _before_age_filter:
+        print(f"  Старше {TWITTER_MAX_AGE_HOURS:g} ч отброшено: {_before_age_filter - len(tweets)}")
     tweets = sort_twitter_items_oldest_first(tweets)
     print(f"  К обработке (не старше {TWITTER_MAX_AGE_HOURS:g} ч): {len(tweets)}")
 
@@ -11058,8 +11256,8 @@ def step3_twitter_accounts(published: set) -> set:
         dup = find_duplicate(published, post_id=post_id, url=post_url)
         if dup:
             skip_reason = f"дубль ({dup[:80]})"
-        elif is_too_old(pub_date):
-            skip_reason = f"старый ({pub_date[:16]})"
+        elif is_too_old(pub_date) or twitter_item_is_too_old(tw):
+            skip_reason = f"старый ({pub_date[:16] or 'по ID ' + str(post_id)[:19]})"
         elif not raw and not media_items:
             skip_reason = "ни текста, ни медиа — публиковать нечего"
         elif not media_items:
@@ -11393,7 +11591,7 @@ def step4_instagram_hashtags(published: set) -> set:
         # Сортируем по дате — самые свежие первыми
         posts = sorted(
             posts,
-            key=lambda p: instagram_date_from_apify_post(p),
+            key=instagram_sort_key,
             reverse=True,
         )
 
@@ -11421,8 +11619,9 @@ def step4_instagram_hashtags(published: set) -> set:
                 continue
 
             pub_date = instagram_date_from_apify_post(post)
-            if is_too_old(pub_date):
-                print(f"  Старый пост ({pub_date[:16]}) — пропуск")
+            age_problem = instagram_age_problem(post)
+            if age_problem:
+                print(f"  Instagram-пост пропущен: {age_problem}")
                 continue
 
             # Берём только те media, в которых отмечен @hashtag
