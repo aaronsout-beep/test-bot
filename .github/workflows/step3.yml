@@ -71,6 +71,14 @@ jobs:
           SCWEET_AUTH_TOKEN:  ${{ secrets.SCWEET_AUTH_TOKEN }}
           SCWEET_CT0:         ${{ secrets.SCWEET_CT0 }}
           SCWEET_PROXY:       ${{ secrets.SCWEET_PROXY }}
+          APIFY_TOKEN:       ${{ secrets.APIFY_TOKEN }}
+          APIFY_POOL_URL:    ${{ secrets.APIFY_POOL_URL }}
+          APIFY_POOL_SECRET: ${{ secrets.APIFY_POOL_SECRET }}
+          APIFY_BASE_URL:    ${{ vars.APIFY_BASE_URL || 'https://api.apify.com/v2' }}
+          APIFY_RUN_TIMEOUT: ${{ vars.APIFY_RUN_TIMEOUT || '180' }}
+          APIFY_TWITTER_ACTOR: ${{ vars.APIFY_TWITTER_ACTOR || 'xquik~x-tweet-scraper' }}
+          APIFY_TWITTER_MAX_ITEMS: ${{ vars.APIFY_TWITTER_MAX_ITEMS || '50' }}
+          APIFY_TWITTER_MAX_TOTAL_CHARGE_USD: ${{ vars.APIFY_TWITTER_MAX_TOTAL_CHARGE_USD }}
           STEP3_LIMIT:        ${{ vars.STEP3_LIMIT || '20' }}
           ALERT_CHANNEL_ID:   ${{ secrets.ALERT_CHANNEL_ID }}
           BOT_NAME:           ${{ vars.BOT_NAME || 'NicoPazBot' }}
@@ -82,6 +90,9 @@ jobs:
           VK_API_VERSION:     ${{ secrets.VK_API_VERSION }}
           VK_FROM_GROUP:      ${{ secrets.VK_FROM_GROUP }}
           VK_CROSSPOST_DELAY_MINUTES:  ${{ vars.VK_CROSSPOST_DELAY_MINUTES || '1' }}
+          MAX_TOKEN:          ${{ secrets.MAX_TOKEN }}
+          MAX_CHAT_ID:        ${{ secrets.MAX_CHAT_ID }}
+          MAX_USER_ID:        ${{ secrets.MAX_USER_ID }}
           YANDEX_API_KEY:    ${{ secrets.YANDEX_API_KEY }}
           YANDEX_FOLDER_ID:  ${{ secrets.YANDEX_FOLDER_ID }}
           USAGE_LOG_URL:   ${{ secrets.USAGE_LOG_URL }}
@@ -91,8 +102,9 @@ jobs:
           GEMINI_FREE_KEYS:    ${{ secrets.GEMINI_FREE_KEYS }}
           GEMINI_QUOTA_URL:    ${{ secrets.GEMINI_QUOTA_URL }}
           GEMINI_QUOTA_SECRET: ${{ secrets.GEMINI_QUOTA_SECRET }}
-          GEMINI_FREE_MODEL:   ${{ vars.GEMINI_FREE_MODEL }}
+          GEMINI_FREE_MODEL:   ${{ vars.GEMINI_FREE_MODEL || 'gemini-3.5-flash-lite' }}
           GEMINI_FREE_OPS:     ${{ vars.GEMINI_FREE_OPS }}
+          BRAND_NAMES_EXTRA:   ${{ vars.BRAND_NAMES_EXTRA }}
         run: python bot.py --step 3
 
       - name: Save state
