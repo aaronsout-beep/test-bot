@@ -65,7 +65,7 @@ def resolve_player(api):
         if rows:
             return rows[0]
     if not query:
-        raise FootballAPIError("Задайте SOFASCORE_PLAYER_ID и SOFASCORE_TEAM_ID (ID именно из SofaScore).")
+        raise FootballAPIError("Задайте SOFASCORE_PLAYER_ID (числовой ID игрока SofaScore). ID клуба обычно определяется автоматически.")
     # Search is cached for a day; the API decides which seasons are present.
     rows = api.get("players", {"search": query}, ttl=86400)
     normalized = re.sub(r"s+", " ", query.casefold()).strip()
