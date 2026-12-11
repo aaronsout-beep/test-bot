@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from api_football_provider import APIFootball, FootballAPIError, read_state, write_state, ASSETS
+from sofascore_provider import SofaScore
 from football_svg_renderer import render_card
 from image_provider import get_team_logo, get_player_photo
 from publisher import publish_photo
@@ -53,7 +54,8 @@ def _player_response(rows):
     return rows[0] if rows else None
 
 def resolve_player(api):
-    player_id = os.environ.get("FOOTBALL_PLAYER_ID", "").strip()
+    player_id = (os.environ.get("SOFASCORE_PLAYER_ID", "").strip()
+                 if isinstance(api, SofaScore) else os.environ.get("FOOTBALL_PLAYER_ID", "").strip())
     query = os.environ.get("FOOTBALL_PLAYER_TAG", "").strip()
     if player_id:
         year = now_utc().year
@@ -63,7 +65,7 @@ def resolve_player(api):
         if rows:
             return rows[0]
     if not query:
-        raise FootballAPIError("Задайте FOOTBALL_PLAYER_TAG (имя для поиска) или FOOTBALL_PLAYER_ID.")
+        raise FootballAPIError("Задайте SOFASCORE_PLAYER_ID и SOFASCORE_TEAM_ID (ID именно из SofaScore).")
     # Search is cached for a day; the API decides which seasons are present.
     rows = api.get("players", {"search": query}, ttl=86400)
     normalized = re.sub(r"s+", " ", query.casefold()).strip()
@@ -82,7 +84,7 @@ def resolve_player(api):
     )
     raise FootballAPIError(
         f"Нельзя однозначно определить игрока по запросу «{query}». "
-        f"Укажите FOOTBALL_PLAYER_ID. Найдены: {names or 'совпадений нет'}"
+        f"Укажите SOFASCORE_PLAYER_ID. Найдены: {names or 'совпадений нет'}"
     )
 
 def _current_team_candidates(player_row):
@@ -153,7 +155,7 @@ def _injury_reason(api, fixture_id, team_id, player_id, league_id, season):
         player = row.get("player") or {}
         team = row.get("team") or {}
         if str(player.get("id")) == str(player_id) and (not team_id or str(team.get("id")) == str(team_id)):
-            return str(player.get("reason") or player.get("type") or "причина не указана в API-Football")
+            return str(player.get("reason") or player.get("type") or "причина не указана")
     return ""
 
 def _last_results(api, team_id):
@@ -169,6 +171,9 @@ def _last_results(api, team_id):
 def _coverage(api, league_id, season):
     if not league_id or not season:
         return {}
+    if isinstance(api, SofaScore):
+        return {"standings": True, "predictions": False, "injuries": False,
+                "fixtures": {"lineups": True, "events": True, "statistics_players": True}}
     rows = api.get("leagues", {"id": league_id, "season": season}, ttl=86400)
     return (rows[0].get("league") or {}).get("coverage") or {} if rows else {}
 
@@ -176,7 +181,7 @@ def _standings(api, league_id, season, team_ids=None):
     if not league_id or not season:
         return "Турнирная таблица недоступна"
     if not _coverage(api, league_id, season).get("standings"):
-        return "Для этого турнира таблица не покрывается API-Football"
+        return "Турнирная таблица недоступна у выбранного источника"
     rows = api.get("standings", {"league": league_id, "season": season}, ttl=3600)
     if not rows:
         return "Положение в таблице не предоставлено"
@@ -193,20 +198,20 @@ def _standings(api, league_id, season, team_ids=None):
 
 def _predictions(api, fixture_id, league_id=None, season=None):
     if league_id and season and not _coverage(api, league_id, season).get("predictions"):
-        return "Прогноз не покрывается для этой лиги/сезона", ""
+        return "Прогноз не предоставляется источником данных", ""
     rows = api.get("predictions", {"fixture": fixture_id}, ttl=3600)
     if not rows:
-        return "Прогноз API-Football пока недоступен", ""
+        return "Прогноз пока недоступен", ""
     row = rows[0]
     pred = row.get("predictions") or {}
     comparison = row.get("comparison") or {}
     percentages = pred.get("percent") or {}
     pct = " • ".join(f"{key}: {value}" for key, value in percentages.items() if value)
-    return _safe(pred.get("advice"), "Прогноз не предоставлен API-Football"), pct
+    return _safe(pred.get("advice"), "Прогноз не предоставлен"), pct
 
 def _injuries_summary(api, fixture_id, home_id, away_id, league_id=None, season=None):
     if league_id and season and not _coverage(api, league_id, season).get("injuries"):
-        return "Травмы и дисквалификации не покрываются для этой лиги/сезона"
+        return "Данные о травмах и дисквалификациях недоступны у источника"
     rows = api.get("injuries", {"fixture": fixture_id}, ttl=14400)
     parts = []
     for row in rows:
@@ -216,7 +221,7 @@ def _injuries_summary(api, fixture_id, home_id, away_id, league_id=None, season=
             continue
         reason = player.get("reason") or player.get("type") or "причина не указана"
         parts.append(f"{team.get('name','Команда')}: {player.get('name','Игрок')} — {reason}")
-    return " • ".join(parts) if parts else "Подтверждённые отсутствующие не указаны API-Football"
+    return " • ".join(parts) if parts else "Нет подтверждённых данных об отсутствующих"
 
 def _lineup_lists(rows, team_id):
     team_row = next((r for r in rows if str((r.get("team") or {}).get("id")) == str(team_id)), None)
@@ -230,7 +235,7 @@ def _lineup_lists(rows, team_id):
     bench_names = [fmt(r) for r in team_row.get("substitutes") or []]
     starters = "\n".join(" • ".join(starter_names[i:i+3]) for i in range(0, len(starter_names), 3))
     bench = "\n".join(" • ".join(bench_names[i:i+3]) for i in range(0, len(bench_names), 3))
-    return starters, bench, "Официальный состав API-Football"
+    return starters, bench, "Состав SofaScore"
 
 def _event_lines(api, fixture_id, league_id=None, season=None):
     if league_id and season and not (_coverage(api, league_id, season).get("fixtures") or {}).get("events"):
@@ -303,7 +308,7 @@ def _post_match(api, tracked, fixture, state):
     goals_text, cards = _event_lines(api, fixture_id, league.get("id"), league.get("season"))
     goals_text = "\n".join(textwrap.wrap(goals_text, width=34, break_long_words=False))
     cards = "\n".join(textwrap.wrap(cards, width=28, break_long_words=False))
-    # API-Football provides the fixture's player ratings; the highest available rating is the explicit POTM proxy.
+    # Use the highest available SofaScore match rating as a clearly labelled proxy.
     player_data = api.get("fixtures/players", {"fixture": fixture_id}, ttl=600) if (_coverage(api, league.get("id"), league.get("season")).get("fixtures") or {}).get("statistics_players") else []
     rated = []
     for team in player_data:
@@ -331,7 +336,7 @@ def _post_match(api, tracked, fixture, state):
         f"<b>Матч завершился!</b>\n{_html(team_text)}\n"
         f"Счёт: <b>{_html(score)}</b>\nГолы и передачи: {_html(goals_text)}\n"
         f"Карточки: {_html(cards)}\n"
-        f"Лучший игрок по максимальному доступному рейтингу API-Football: {_html(best)}"
+         f"Лучший игрок по максимальному доступному рейтингу: {_html(best)}"
         f"{(' — ' + _html(rating)) if rating else ''}\nПоложение: {_html(standings)}"
     )
     if not tracked.get("final_card_posted"):
@@ -369,13 +374,13 @@ def _post_match(api, tracked, fixture, state):
         stats_lines = "\n".join(f"• {_html(v)}" for v in metrics)
         pcaption = (
             f"<b>{_html(name)} vs {_html(opponent or 'соперник')}</b>\n"
-            f"Оценка API-Football: {_html(stat.get('rating') or '—')}\n"
+            f"Оценка SofaScore: {_html(stat.get('rating') or '—')}\n"
             f"{stats_lines or 'Нет ненулевых показателей'}"
         )
         if not publish_photo(player_card, pcaption):
             return False
     else:
-        print(f"Для player_id={player_id} API-Football не вернул статистику игрока; статистический пост пропущен.")
+        print(f"Для player_id={player_id} источник не вернул статистику игрока; статистический пост пропущен.")
         tracked["player_stats_posted"] = True
         write_state(state)
         return True
@@ -407,7 +412,7 @@ def _pre_match(api, tracked, fixture):
         f"<b>День матча!</b>\n{_html(home.get('name'))} (дома) — "
         f"{_html(away.get('name'))} (в гостях)\n"
         f"{_html(league.get('name'))}, {_html(league.get('round') or 'этап не указан')}\n"
-        f"{_html(msk(fx.get('date')))}\nПрогноз API-Football: {_html(prediction)}"
+        f"{_html(msk(fx.get('date')))}\nПрогноз: {_html(prediction)}"
     )
     return publish_photo(card, caption)
 
@@ -434,14 +439,15 @@ def _lineup_post(api, tracked, fixture, rows, selected_team, status):
         "ВРЕМЯ_МСК": msk_time(fx.get("date")), "СХЕМА": _safe((selected_team or {}).get("formation")),
         "ИГРОКИ_СТАРТОВОГО_СОСТАВА": starters or "Состав не опубликован",
         "СПИСОК_ЗАПАСНЫХ": bench or "Список запасных не опубликован",
-        "СТАТУС": "Официальный состав API-Football",
+        "СТАТУС": "Состав SofaScore",
     }, images={"lineup_home": get_team_logo(api, (team or {}).get("id"), (team or {}).get("logo"))},
        output_name=f"xi_{fx.get('id')}.png")
     return publish_photo(card, headline)
 
 def run_football_step():
     state = read_state()
-    api = APIFootball(state)
+    source = os.environ.get("FOOTBALL_DATA_PROVIDER", "sofascore").strip().lower()
+    api = APIFootball(state) if source == "api-football" else SofaScore(state)
     player_row = resolve_player(api)
     player = player_row.get("player") or {}
     player_id = str(player.get("id"))
