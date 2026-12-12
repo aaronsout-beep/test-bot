@@ -208,8 +208,7 @@ class SofaScore:
                 team = team if isinstance(team, dict) else {}
                 team_id = player.get("teamId") or team.get("id")
                 team_name = player.get("teamName") or team.get("name")
-                manual_team_id = os.environ.get("SOFASCORE_TEAM_ID", "").strip()
-                if not team_id and not manual_team_id and self.apify_enabled and self._apify_configured():
+                if not team_id and self.apify_enabled and self._apify_configured():
                     try:
                         rows = self._actor({"mode": "player", "playerId": int(pid), "maxItems": 1})
                         actor_row = next((r for r in rows if r.get("kind") == "player"), {})
@@ -222,12 +221,12 @@ class SofaScore:
                                      or actor_team.get("name"))
                         player = actor_player or player
                     except FootballAPIError:
-                        # The optional manual override below still lets the
-                        # operator recover if the Actor has no credit/token.
                         pass
-                team_id = team_id or manual_team_id
                 if not team_id:
-                    raise FootballAPIError("Не удалось определить текущий клуб по профилю игрока SofaScore. Проверьте SOFASCORE_PLAYER_ID или задайте необязательный SOFASCORE_TEAM_ID как ручной override.")
+                    raise FootballAPIError(
+                        f"Не удалось определить клуб для SOFASCORE_PLAYER_ID={pid} "
+                        "по профилю SofaScore и резервному профилю Actor."
+                    )
                 return [{"player": {"id": player.get("id") or pid, "name": ru_name(player, "player") or ru_name(player.get("shortName"), "player")},
                          "statistics": [{"team": {"id": team_id, "name": team_name},
                                          "league": {"season": datetime.now().year}}]}]
@@ -251,22 +250,67 @@ class SofaScore:
             if params.get("id"):
                 row = self.fixture(params["id"], force=force)
                 return [row] if row else []
+
+            if params.get("live"):
+                try:
+                    payload = self._direct("sport/football/events/live", ttl, force)
+                    rows = [_event(event) for event in payload.get("events", [])]
+                except FootballAPIError as exc:
+                    print(f"SofaScore live-events direct request failed: {exc}")
+                    rows = []
+                if not rows and self.apify_enabled:
+                    try:
+                        # Keep the fallback small so the configured Apify charge cap
+                        # remains effective on hourly workflow runs.
+                        rows = self._actor_events("live", maxItems=10)
+                    except FootballAPIError as exc:
+                        print(f"SofaScore live-events Actor fallback failed: {exc}")
+                return rows
+
             team_id = params.get("team")
-            span = "next" if params.get("next") else "last"
-            try:
-                payload = self._direct(f"team/{team_id}/events/{span}/0", ttl, force)
-                events = payload.get("events", [])
-                rows = [_event(e) for e in events]
-            except FootballAPIError:
-                rows = []
-            if not rows and self.apify_enabled:
-                rows = self._actor_events("team", teamId=int(team_id), entityEventsSpan=span, includeEntityEvents=True, includeNearEvents=True)
-                for row in rows:
-                    native = row.get("_native") or {}
-                    row.setdefault("teams", {})
-                    if not row["teams"].get("home"):
-                        row["teams"]["home"] = {"id": native.get("homeTeamId"), "name": ru_name(native.get("homeTeam"), "team")}
-            return rows
+            if not team_id:
+                return []
+            span = params.get("span") or ("next" if params.get("next") else "last")
+            spans = ("next", "last") if span == "both" else (span,)
+            rows = []
+            for direction in spans:
+                try:
+                    payload = self._direct(f"team/{team_id}/events/{direction}/0", ttl, force)
+                    rows.extend(_event(event) for event in payload.get("events", []))
+                except FootballAPIError as exc:
+                    print(f"SofaScore team-events direct request failed for team={team_id}, span={direction}: {exc}")
+            def is_live_or_recent_final(row):
+                fixture = row.get("fixture") or {}
+                status = (fixture.get("status") or {}).get("short")
+                if status in {"1H", "2H", "HT", "ET", "BT", "P", "LIVE", "INT"}:
+                    return True
+                if status not in {"FT", "AET", "PEN"}:
+                    return False
+                try:
+                    started = datetime.fromisoformat(str(fixture.get("date") or "").replace("Z", "+00:00"))
+                    if started.tzinfo is None:
+                        started = started.replace(tzinfo=timezone.utc)
+                    age = datetime.now(timezone.utc) - started.astimezone(timezone.utc)
+                    return 0 <= age.total_seconds() <= 5 * 60 * 60
+                except (TypeError, ValueError):
+                    return False
+
+            has_live_or_recent_final = any(is_live_or_recent_final(row) for row in rows)
+            if self.apify_enabled and (not rows or (span == "both" and not has_live_or_recent_final)):
+                try:
+                    actor_rows = self._actor_events(
+                        "team", teamId=int(team_id), entityEventsSpan=span,
+                        includeEntityEvents=True, includeNearEvents=True, maxItems=10
+                    )
+                    rows.extend(actor_rows)
+                except (FootballAPIError, TypeError, ValueError) as exc:
+                    print(f"SofaScore team-events Actor fallback failed for team={team_id}, span={span}: {exc}")
+            unique = {}
+            for row in rows:
+                event_id = (row.get("fixture") or {}).get("id")
+                if event_id:
+                    unique[str(event_id)] = row
+            return list(unique.values())
         if endpoint == "fixtures/lineups":
             try:
                 payload = self._direct(f"event/{params.get('fixture')}/lineups", ttl, force)
