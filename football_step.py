@@ -16,9 +16,113 @@ from sofascore_provider import SofaScore
 from football_svg_renderer import render_card
 from image_provider import get_team_logo, get_player_photo
 from publisher import publish_photo
+from gemini_free_pool import GeminiFreePool, GeminiPoolExhausted, RemoteQuota, load_keys_from_env
+from glossary import take_name_fallbacks
 
 MSK = ZoneInfo("Europe/Moscow")
 UTC = timezone.utc
+
+def _gemini_name_pool():
+    global _NAME_REVIEW_POOL, _NAME_REVIEW_POOL_READY
+    if _NAME_REVIEW_POOL_READY:
+        return _NAME_REVIEW_POOL
+    _NAME_REVIEW_POOL_READY = True
+    keys = load_keys_from_env()
+    if not keys:
+        print("Проверка резервных имён пропущена: ключи Gemini Free не заданы.")
+        return None
+    model = os.environ.get("GEMINI_FREE_MODEL", "gemini-3.5-flash-lite").strip()
+    quota_url = os.environ.get("GEMINI_QUOTA_URL", "").strip()
+    quota_secret = os.environ.get("GEMINI_QUOTA_SECRET", "").strip()
+    quota = RemoteQuota(quota_url, quota_secret, len(keys)) if quota_url and quota_secret else None
+    _NAME_REVIEW_POOL = GeminiFreePool(
+        keys=keys, model=model,
+        rpm=int(os.environ.get("GEMINI_FREE_RPM") or 15),
+        tpm=int(os.environ.get("GEMINI_FREE_TPM") or 250000),
+        rpd=int(os.environ.get("GEMINI_FREE_RPD") or 500),
+        safety=float(os.environ.get("GEMINI_FREE_SAFETY") or 0.9),
+        state_file=os.environ.get("GEMINI_FREE_STATE_FILE") or "gemini_quota_state.json",
+        base_url=os.environ.get("GEMINI_BASE_URL") or "https://generativelanguage.googleapis.com/v1beta",
+        quota=quota,
+    )
+    print(f"Проверка имён: подключён Gemini Free, ключей в пуле {len(keys)}.")
+    return _NAME_REVIEW_POOL
+
+
+def _review_pending_name_fallbacks():
+    """Checks only names for which SofaScore supplied no Russian translation."""
+    entries = take_name_fallbacks()
+    unique = []
+    seen = set()
+    for entry in entries:
+        source = str(entry.get("source") or "").strip()
+        candidate = str(entry.get("candidate") or "").strip()
+        if not source or not candidate:
+            continue
+        key = (source.casefold(), candidate.casefold())
+        if key not in seen:
+            seen.add(key)
+            unique.append({"source": source, "candidate": candidate})
+    if not unique:
+        return {}
+    pool = _gemini_name_pool()
+    if not pool:
+        return {}
+    prompt_data = [{"id": i, **item} for i, item in enumerate(unique)]
+    prompt = (
+        "Проверь русское написание имён футболистов и названий футбольных клубов. "
+        "source — оригинальное написание из данных SofaScore; candidate — резервная "
+        "автоматическая русская запись. Исправляй только имя или название, не добавляй "
+        "титулы и не меняй идентичность. Если не уверен, оставь candidate. "
+        "Верни только JSON вида {\"items\":[{\"id\":0,\"ru\":\"...\"}]}; "
+        "сохрани все id и порядок.\n"
+        + json.dumps(prompt_data, ensure_ascii=False)
+    )
+    try:
+        text, key_no, usage = pool.generate(
+            prompt,
+            max_output_tokens=max(400, len(unique) * 32),
+            timeout=int(os.environ.get("GEMINI_FREE_TIMEOUT") or 30),
+            json_mode=True,
+            model=os.environ.get("GEMINI_FREE_MODEL") or "gemini-3.5-flash-lite",
+        )
+        fence = chr(96) * 3
+        clean = re.sub(r"^\s*" + fence + r"(?:json)?\s*|\s*" + fence + r"\s*$", "", text or "", flags=re.I)
+        payload = json.loads(clean)
+        suggestions = {
+            int(row.get("id")): str(row.get("ru") or "").strip()
+            for row in payload.get("items", [])
+            if isinstance(row, dict) and str(row.get("id", "")).isdigit()
+        }
+        fixes = {}
+        for i, item in enumerate(unique):
+            suggested = suggestions.get(i, "")
+            if suggested and re.search(r"[А-Яа-яЁё]", suggested):
+                fixes[item["candidate"]] = suggested
+        print(
+            f"Проверены fallback-имена через Gemini Free: {len(unique)}; "
+            f"исправлений: {sum(a != b for a, b in fixes.items())}; ключ пула #{key_no}."
+        )
+        return fixes
+    except (GeminiPoolExhausted, requests.RequestException, ValueError, TypeError, KeyError) as exc:
+        print(f"Проверка имён через Gemini Free недоступна: {exc}. Оставляю данные SofaScore/словаря.")
+        return {}
+    except Exception as exc:
+        print(f"Проверка имён через Gemini Free завершилась ошибкой: {exc}.")
+        return {}
+
+
+def _fix_name_text(value, corrections):
+    text = str(value or "")
+    for candidate, corrected in sorted(corrections.items(), key=lambda item: len(item[0]), reverse=True):
+        if candidate and corrected:
+            text = text.replace(candidate, corrected)
+    return text
+
+
+_NAME_REVIEW_POOL = None
+_NAME_REVIEW_POOL_READY = False
+
 
 def now_utc():
     return datetime.now(UTC)
@@ -367,22 +471,43 @@ def _lineup_lists(rows, team_id):
 
 def _event_lines(api, fixture_id, league_id=None, season=None):
     if league_id and season and not (_coverage(api, league_id, season).get("fixtures") or {}).get("events"):
-        return "События не покрываются для этой лиги/сезона", "Данные о карточках не покрываются для этой лиги/сезона"
+        message = "События не покрываются для этой лиги/сезона"
+        return message, message, message
     rows = api.get("fixtures/events", {"fixture": fixture_id}, ttl=120)
-    goals, cards = [], []
-    for row in rows:
-        typ = (row.get("type") or "").lower()
-        detail = row.get("detail") or ""
+    goals, graphic_goals, cards = [], [], []
+    def event_order(row):
         time = row.get("time") or {}
-        minute = str(time.get("elapsed") or "")
+        try:
+            elapsed = int(time.get("elapsed") or 0)
+            extra = int(time.get("extra") or 0)
+            return elapsed, extra
+        except (TypeError, ValueError):
+            return 999, 0
+    for row in sorted(rows, key=event_order):
+        typ = (row.get("type") or "").lower()
+        detail = (row.get("detail") or "").strip()
+        time = row.get("time") or {}
+        elapsed, extra = time.get("elapsed"), time.get("extra")
+        minute = f"{elapsed}+{extra}" if elapsed is not None and extra else str(elapsed or "—")
         player = (row.get("player") or {}).get("name") or "Игрок"
         assist = (row.get("assist") or {}).get("name")
         if typ == "goal":
-            goals.append(f"{minute}′ {player}" + (f" (пас: {assist})" if assist else ""))
+            goals.append(f"{minute}′ ⚽️ {player}" + (f" (🅰️ {assist})" if assist else ""))
+            graphic_goals.append(f"{minute}′ {player}")
         elif typ == "card":
-            team = (row.get("team") or {}).get("name") or ""
-            cards.append(f"{minute}′ {player} — {detail} ({team})")
-    return (" • ".join(goals) or "Голы не отмечены"), (" • ".join(cards) or "Карточки не отмечены")
+            raw = detail.casefold().replace(" ", "_")
+            if "red" in raw or "красн" in raw:
+                card_type = "красная карточка"
+            elif "second_yellow" in raw or "secondyellow" in raw:
+                card_type = "вторая жёлтая карточка"
+            elif "yellow" in raw or "жёлт" in raw or "желт" in raw:
+                card_type = "жёлтая карточка"
+            else:
+                card_type = "карточка"
+            cards.append(f"{minute}′ {player} — {card_type}")
+    return ("\n".join(goals) or "Голы не отмечены",
+            "\n".join(graphic_goals) or "Голы не отмечены",
+            "\n".join(cards) or "Карточки не отмечены")
 
 def _player_fixture_stat(api, fixture_id, player_id, league_id=None, season=None):
     if league_id and season and not (_coverage(api, league_id, season).get("fixtures") or {}).get("statistics_players"):
@@ -398,34 +523,60 @@ def _player_fixture_stat(api, fixture_id, player_id, league_id=None, season=None
                 shots = stat.get("shots") or {}
                 dribbles = stat.get("dribbles") or {}
                 tackles = stat.get("tackles") or {}
+                crosses = stat.get("crosses") or {}
                 return {
                     "player": p, "rating": stat.get("games", {}).get("rating"),
                     "minutes": stat.get("games", {}).get("minutes"),
                     "goals": goals.get("total"), "assists": goals.get("assists"),
-                    "key_passes": passes.get("key"), "shots": shots.get("total"),
-                    "on_target": shots.get("on"), "blocked": shots.get("blocked"),
-                    "xgot": None, "touches": stat.get("touches"),
-                    "dribbles": dribbles.get("success"), "tackles": tackles.get("won"),
-                    "interceptions": tackles.get("interceptions"),
+                    "key_passes": passes.get("key"), "accurate_passes": passes.get("accurate"),
+                    "total_passes": passes.get("total"), "pass_accuracy": passes.get("accuracy"),
+                    "crosses": crosses.get("total"), "accurate_crosses": crosses.get("accurate"),
+                    "shots": shots.get("total"), "on_target": shots.get("on"),
+                    "touches": stat.get("touches"), "dribbles": dribbles.get("success"),
+                    "tackles": tackles.get("won"), "interceptions": tackles.get("interceptions"),
+                    "total_distance": stat.get("distance"),
                 }
     return None
 
 def _metric_text(stats):
+    def nonzero(value):
+        if value in (None, "", 0, "0", "0.0"):
+            return False
+        try:
+            return float(str(value).replace("%", "").replace(",", ".")) != 0
+        except (TypeError, ValueError):
+            return True
+
+    def ratio(accurate, total, accuracy=None):
+        if not nonzero(accurate):
+            return None
+        result = f"{accurate}/{total or 0}"
+        if nonzero(accuracy):
+            result += f" ({accuracy}%)"
+        elif nonzero(total):
+            try:
+                result += f" ({100 * float(accurate) / float(total):.0f}%)"
+            except (TypeError, ValueError, ZeroDivisionError):
+                pass
+        return result
+
     entries = [
         ("Сыграно минут", stats.get("minutes")),
+        ("Ключевые пасы", stats.get("key_passes")),
+        ("Точность пасов", stats.get("pass_accuracy")),
         ("Голы", stats.get("goals")),
         ("Голевые передачи", stats.get("assists")),
-        ("Ключевые пасы", stats.get("key_passes")),
-        ("Удары", stats.get("shots")),
-        ("Ожидаемые голы в створ (xGOT)", stats.get("xgot")),
-        ("Удары в створ", stats.get("on_target")),
-        ("Заблокированные удары", stats.get("blocked")),
+        ("Навесы (точность)", ratio(stats.get("accurate_crosses"), stats.get("crosses"))),
+        ("Точные пасы", ratio(stats.get("accurate_passes"), stats.get("total_passes"), stats.get("pass_accuracy"))),
+        ("Удары по воротам", stats.get("shots")),
+        ("Удары в створ ворот", stats.get("on_target")),
         ("Касания", stats.get("touches")),
-        ("Успешные обводки", stats.get("dribbles")),
-        ("Выигранные отборы", stats.get("tackles")),
+        ("Дриблинг (успешные)", stats.get("dribbles")),
+        ("Общая дистанция", f"{stats.get('total_distance')} м" if nonzero(stats.get("total_distance")) else None),
+        ("Отборы (выигранные)", stats.get("tackles")),
         ("Перехваты", stats.get("interceptions")),
     ]
-    return [f"{label}: {value}" for label, value in entries if value not in (None, 0, "0", "")]
+    return [f"{label}: {value}" for label, value in entries if nonzero(value)]
 
 def _post_match(api, tracked, fixture, state):
     fx, teams, league = _fixture_ids(fixture)
@@ -433,40 +584,65 @@ def _post_match(api, tracked, fixture, state):
     home, away = teams.get("home") or {}, teams.get("away") or {}
     goals = fixture.get("goals") or {}
     score = f"{goals.get('home','—')} : {goals.get('away','—')}"
-    goals_text, cards = _event_lines(api, fixture_id, league.get("id"), league.get("season"))
-    goals_text = "\n".join(textwrap.wrap(goals_text, width=34, break_long_words=False))
-    cards = "\n".join(textwrap.wrap(cards, width=28, break_long_words=False))
-    # Use the highest available SofaScore match rating as a clearly labelled proxy.
+    goals_text, graphic_goals, cards = _event_lines(api, fixture_id, league.get("id"), league.get("season"))
+
     player_data = api.get("fixtures/players", {"fixture": fixture_id}, ttl=600) if (_coverage(api, league.get("id"), league.get("season")).get("fixtures") or {}).get("statistics_players") else []
     rated = []
     for team in player_data:
         for row in team.get("players") or []:
             p = row.get("player") or {}
             stat = (row.get("statistics") or [{}])[0]
-            rating = (stat.get("games") or {}).get("rating")
+            rating_value = (stat.get("games") or {}).get("rating")
             try:
-                if rating not in (None, ""):
-                    rated.append((float(rating), p.get("name") or "Игрок"))
+                if rating_value not in (None, ""):
+                    rated.append((float(rating_value), p.get("name") or "Игрок", rating_value))
             except (TypeError, ValueError):
                 pass
-    best, rating = (max(rated) if rated else ("Лучший игрок не указан", ""))
-    standings = _standings(api, league.get("id"), league.get("season"), [home.get("id"), away.get("id")], league.get("season_id"))
-    team_text = f"{home.get('name','Хозяева')} — {away.get('name','Гости')}"
+    if rated:
+        _, best, rating = max(rated, key=lambda item: item[0])
+    else:
+        best, rating = "Лучший игрок не указан", ""
+    standings = _standings(api, league.get("id"), league.get("season"),
+                           [home.get("id"), away.get("id")], league.get("season_id"))
+    corrections = _review_pending_name_fallbacks()
+    home = {**home, "name": _fix_name_text(home.get("name"), corrections)}
+    away = {**away, "name": _fix_name_text(away.get("name"), corrections)}
+    league = {**league, "name": _fix_name_text(league.get("name"), corrections),
+              "round": _fix_name_text(league.get("round"), corrections)}
+    goals_text = _fix_name_text(goals_text, corrections)
+    graphic_goals = _fix_name_text(graphic_goals, corrections)
+    cards = _fix_name_text(cards, corrections)
+    best = _fix_name_text(best, corrections)
+    standings = _fix_name_text(standings, corrections)
+
+    def standings_card(value):
+        lines = []
+        for item in str(value or "").split(" • "):
+            match = re.match(r"(.+?):\s*(\d+)\s*место,\s*(\d+)\s*очков", item)
+            if match:
+                lines.extend((match.group(1), f"Место — {match.group(2)}",
+                              f"Кол-во очков — {match.group(3)}", ""))
+            elif item.strip():
+                lines.append(item.strip())
+        return "\n".join(lines).strip() or "Турнирное положение недоступно"
+
+    standing_text = standings_card(standings)
     card = render_card("03_full_time.svg", {
         "ТУРНИР": _safe(league.get("name")), "НОМЕР_ТУРА": _safe(league.get("round"), "Этап не указан"),
-        "ХОЗЯЕВА": _safe(home.get("name")), "СЧЁТ": score, "ГОСТИ": _safe(away.get("name")),
         "ПАРА_СЧЁТ": f"{_safe(home.get('name'))}  {score}  {_safe(away.get('name'))}",
-        "ДАТА": msk(fx.get("date")), "СТАДИОН": _safe((fx.get("venue") or {}).get("name")),
-        "АВТОРЫ_ГОЛОВ_И_АССИСТЫ": goals_text, "КЛЮЧЕВЫЕ_СОБЫТИЯ": "Матч завершён",
-        "ЖЁЛТЫЕ_И_КРАСНЫЕ": cards, "ИГРОК": best, "ОЦЕНКА": rating,
-        "ПОЛОЖЕНИЕ_ПОСЛЕ_МАТЧА": standings,
-    }, images={"home_logo": get_team_logo(api, home.get("id"), home.get("logo")), "away_logo": get_team_logo(api, away.get("id"), away.get("logo"))}, output_name=f"ft_{fixture_id}.png")
+        "ГОЛЫ": graphic_goals, "ПОЛОЖЕНИЕ": standing_text,
+        "ИГРОК": best, "ОЦЕНКА": rating,
+    }, images={"home_logo": get_team_logo(api, home.get("id"), home.get("logo")),
+               "away_logo": get_team_logo(api, away.get("id"), away.get("logo"))},
+       output_name=f"ft_{fixture_id}.png")
     caption = (
-        f"🏁 <b>Матч завершился!</b>\n\n⚔️ {_html(team_text)}\n"
-        f"🔢 Счёт: <b>{_html(score)}</b>\n⚽ Голы и передачи:\n{_html(goals_text)}\n"
-        f"🟨 Карточки:\n{_html(cards)}\n"
-        f"⭐ Лучший по доступному рейтингу: {_html(best)}"
-        f"{(' — ' + _html(rating)) if rating else ''}\n🏆 Положение: {_html(standings)}"
+        f"🏁 <b>Матч завершился!</b>\n"
+        f"⚔️ {_html(home.get('name','Хозяева'))} <b>{_html(score)}</b> {_html(away.get('name','Гости'))}\n\n"
+        f"📊 <b>Голы и ассисты:</b>\n{_html(goals_text)}\n\n"
+        f"🟨 <b>Карточки:</b>\n{_html(cards)}\n\n"
+        f"⭐ Лучший игрок матча: {_html(best)}"
+        f"{(' — ' + _html(rating)) if rating else ''}\n"
+        f"🏆 Турнирное положение: {_html(standings)}"
     )
     if not tracked.get("final_card_posted"):
         if not publish_photo(card, caption):
@@ -479,28 +655,25 @@ def _post_match(api, tracked, fixture, state):
     player_id = tracked.get("player_id")
     stat = _player_fixture_stat(api, fixture_id, player_id, league.get("id"), league.get("season"))
     if stat:
-        name = _safe((stat.get("player") or {}).get("name"), tracked.get("player_name"))
+        stat_corrections = _review_pending_name_fallbacks()
+        name = _fix_name_text(_safe((stat.get("player") or {}).get("name"), tracked.get("player_name")), stat_corrections)
         opponent = away.get("name") if str(tracked.get("team_id")) == str(home.get("id")) else home.get("name")
+        opponent = _fix_name_text(opponent, stat_corrections)
         metrics = _metric_text(stat)
-        one = " • ".join(metrics[:4]) or "Нет ненулевых показателей"
-        two = " • ".join(metrics[4:8]) or ""
-        three = " • ".join(metrics[8:]) or ""
         photo = get_player_photo(api, player_id)
+        heatmap = []
+        try:
+            if callable(getattr(api, "player_heatmap", None)):
+                heatmap = api.player_heatmap(fixture_id, player_id) or []
+        except Exception as exc:
+            print(f"SofaScore heatmap request failed for fixture={fixture_id}, player={player_id}: {exc}")
         player_card = render_card("04_player_performance.svg", {
             "ИГРОК": name, "КОМАНДА": f"vs {opponent or 'соперник'}",
-            "ОЦЕНКА": _safe(stat.get("rating")), "МИНУТЫ": _safe(stat.get("minutes")),
-            "ГОЛЫ": _safe(stat.get("goals"), "0"), "АССИСТЫ": _safe(stat.get("assists"), "0"),
-            "КЛЮЧЕВЫЕ_ПАСЫ": one, "УДАРЫ": two, "В_СТВОР": three,
-            "ЗАБЛОКИРОВАНО": "", "xGOT": "",
-            "ТЕПЛОВАЯ_КАРТА": "",
-            "СТРОКА_МИНУТЫ_ГОЛЫ_АССИСТЫ": " • ".join(metrics[:3]),
-            "СТАТИСТИКА_1": " • ".join(metrics[3:7]),
-            "СТАТИСТИКА_2": " • ".join(metrics[7:10]),
-            "СТАТИСТИКА_3": " • ".join(metrics[10:13]),
-            "СТАТИСТИКА_4": " • ".join(metrics[13:16]),
-            "ПРОФИЛЬ_АКТИВНОСТИ": "Сводка числовых показателей, не карта позиций",
-        }, images={"player": photo}, activity=stat, output_name=f"player_{fixture_id}_{player_id}.png")
-        stats_lines = "\n".join(f"• {_html(v)}" for v in metrics)
+            "РЕЙТИНГ": _safe(stat.get("rating"), "—"),
+            "КАРТА_НЕДОСТУПНА": "Тепловая карта SofaScore пока недоступна",
+        }, images={"player": photo}, heatmap=heatmap,
+           output_name=f"player_{fixture_id}_{player_id}.png")
+        stats_lines = "\n".join(f"• {_html(value)}" for value in metrics)
         pcaption = (
             f"📊 <b>{_html(name)} vs {_html(opponent or 'соперник')}</b>\n"
             f"⭐ Оценка SofaScore: {_html(stat.get('rating') or '—')}\n\n"
@@ -513,6 +686,8 @@ def _post_match(api, tracked, fixture, state):
         tracked["player_stats_posted"] = True
         write_state(state)
         return True
+    tracked["player_stats_posted"] = True
+    write_state(state)
     return True
 
 def _pre_match(api, tracked, fixture):
@@ -534,6 +709,18 @@ def _pre_match(api, tracked, fixture):
         "Травмы и дисквалификации", tracked_team_name, "", *injury_results.splitlines()
     ])
     standings = _standings(api, league.get("id"), league.get("season"), [home.get("id"), away.get("id")], league.get("season_id"))
+    corrections = _review_pending_name_fallbacks()
+    home = {**home, "name": _fix_name_text(home.get("name"), corrections)}
+    away = {**away, "name": _fix_name_text(away.get("name"), corrections)}
+    tracked_team_name = _fix_name_text(tracked_team_name, corrections)
+    match_results = _fix_name_text(match_results, corrections)
+    matches_panel = _fix_name_text(matches_panel, corrections)
+    injury_results = _fix_name_text(injury_results, corrections)
+    injuries_panel = _fix_name_text(injuries_panel, corrections)
+    standings = _fix_name_text(standings, corrections)
+    prediction = _fix_name_text(prediction, corrections)
+    league = {**league, "name": _fix_name_text(league.get("name"), corrections),
+              "round": _fix_name_text(league.get("round"), corrections)}
     logos = {
         "home_logo": get_team_logo(api, home.get("id"), home.get("logo")),
         "away_logo": get_team_logo(api, away.get("id"), away.get("logo")),
@@ -577,6 +764,21 @@ def _lineup_post(api, tracked, fixture, rows, selected_team, status):
                 name = str(player_entry.get("name") or player_entry.get("shortName")).strip()
                 break
     name = name or "Игрок"
+    
+    corrections = _review_pending_name_fallbacks()
+    name = _fix_name_text(name, corrections)
+    bench = _fix_name_text(bench, corrections)
+    team = {**(team or {}), "name": _fix_name_text((team or {}).get("name"), corrections)}
+    opponent = {**(opponent or {}), "name": _fix_name_text((opponent or {}).get("name"), corrections)}
+    league = {**league, "name": _fix_name_text(league.get("name"), corrections)}
+    for lineup_row in rows:
+        for roster_group in (lineup_row.get("startXI") or [], lineup_row.get("substitutes") or []):
+            for entry in roster_group:
+                player = entry.get("player") or {}
+                player["name"] = _fix_name_text(player.get("name"), corrections)
+    for entry in (selected_team or {}).get("startXI") or []:
+        player = entry.get("player") or {}
+        player["name"] = _fix_name_text(player.get("name"), corrections)
     if status == "starter":
         headline = f"✅ <b>{_html(name)}</b> в стартовом составе!"
     elif status == "bench":
@@ -746,6 +948,8 @@ def run_football_step():
                 print(f"Итоговые посты fixture_id={fixture_key} не опубликованы.")
         elif status_short not in final_statuses and not tracked.get("final_posted"):
             print(f"fixture_id={fixture_key}: матч ещё не завершён (статус {status_short or 'неизвестен'}).")
+    # Check any fallback names resolved during fixture discovery before exiting.
+    _review_pending_name_fallbacks()
     # Retain recent final fixture IDs to prevent duplicate discovery and keep state small.
     current = state.get("fixtures", {})
     if len(current) > 30:
