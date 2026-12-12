@@ -34,8 +34,8 @@ _PLAYER_NAMES = {
 }
 _INJURIES = {
     "muscle injury": "Мышечная травма", "thigh injury": "Травма бедра",
-    "hamstring injury": "Травма задней поверхности бедра", "achilles tendon injury": "Травма ахиллова сухожилия",
-    "achilles injury": "Травма ахиллова сухожилия", "knee injury": "Травма колена",
+    "hamstring injury": "Травма бедра", "achilles tendon injury": "Травма ахилла",
+    "achilles injury": "Травма ахилла", "knee injury": "Травма колена",
     "ankle injury": "Травма голеностопа", "calf injury": "Травма икроножной мышцы",
     "groin injury": "Травма паха", "back injury": "Травма спины", "shoulder injury": "Травма плеча",
     "foot injury": "Травма стопы", "leg injury": "Травма ноги", "illness": "Болезнь",
