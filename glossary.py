@@ -23,6 +23,7 @@ glossary.py — Словарь терминов и имён для редакт�
 """
 
 import re
+import unicodedata
 
 GLOSSARY: list[dict] = [
     # ── Имена и фамилии ──────────────────────────────────────────────────────
@@ -981,3 +982,174 @@ def glossary_for_prompt() -> str:
             line += f"  ({comment})"
         lines.append(line)
     return "\n".join(lines)
+
+
+# ── SofaScore Russian names and fallback glossary ───────────────────────────
+_TEAM_NAMES = {
+    "como": "Комо", "bologna": "Болонья", "atalanta": "Аталанта",
+    "inter": "Интер", "internazionale": "Интер", "ac milan": "Милан", "milan": "Милан",
+    "juventus": "Ювентус", "roma": "Рома", "napoli": "Наполи", "lazio": "Лацио",
+    "fiorentina": "Фиорентина", "torino": "Торино", "udinese": "Удинезе",
+    "cagliari": "Кальяри", "genoa": "Дженоа", "sassuolo": "Сассуоло",
+    "lecce": "Лечче", "parma": "Парма", "empoli": "Эмполи", "monza": "Монца",
+    "verona": "Верона", "hellas verona": "Верона", "pisa": "Пиза",
+    "palermo": "Палермо", "sampdoria": "Сампдория", "venezia": "Венеция",
+    "arsenal": "Арсенал", "chelsea": "Челси", "liverpool": "Ливерпуль",
+    "manchester city": "Манчестер Сити", "manchester united": "Манчестер Юнайтед",
+    "tottenham": "Тоттенхэм", "tottenham hotspur": "Тоттенхэм", "newcastle united": "Ньюкасл Юнайтед",
+    "real madrid": "Реал Мадрид", "barcelona": "Барселона", "atletico madrid": "Атлетико Мадрид",
+    "real racing club": "Расинг", "racing club de santander": "Расинг", "racing santander": "Расинг", "racing club": "Расинг", "racing": "Расинг",
+    "bayern munich": "Бавария", "bayern münchen": "Бавария", "borussia dortmund": "Боруссия Дортмунд",
+    "paris saint-germain": "Пари Сен-Жермен", "psg": "Пари Сен-Жермен",
+    "villarreal": "Вильярреал", "famalicao": "Фамаликан", "famalicão": "Фамаликан",
+    "arsenal fc": "Арсенал", "ajax": "Аякс", "benfica": "Бенфика", "porto": "Порту",
+    "sporting cp": "Спортинг", "celtic": "Селтик", "rangers": "Рейнджерс",
+}
+_COMPETITIONS = {
+    "serie a": "Серия А", "serie b": "Серия Б", "premier league": "Премьер-лига",
+    "la liga": "Ла Лига", "laliga": "Ла Лига", "bundesliga": "Бундеслига",
+    "ligue 1": "Лига 1", "eredivisie": "Эредивизи", "champions league": "Лига чемпионов УЕФА",
+    "uefa champions league": "Лига чемпионов УЕФА", "europa league": "Лига Европы УЕФА",
+    "uefa europa league": "Лига Европы УЕФА", "conference league": "Лига конференций УЕФА",
+}
+_PLAYER_NAMES = {
+    "jesús rodríguez": "Хесус Родригес", "luis milla": "Луис Милья",
+    "moise kean": "Мойзе Кин", "emil holm": "Эмиль Хольм", "martin vitik": "Мартин Витик",
+}
+_INJURIES = {
+    "muscle injury": "Мышечная травма", "thigh injury": "Травма бедра",
+    "hamstring injury": "Травма бедра", "achilles tendon injury": "Травма ахилла",
+    "achilles injury": "Травма ахилла", "knee injury": "Травма колена",
+    "ankle injury": "Травма голеностопа", "calf injury": "Травма икроножной мышцы",
+    "groin injury": "Травма паха", "back injury": "Травма спины", "shoulder injury": "Травма плеча",
+    "foot injury": "Травма стопы", "leg injury": "Травма ноги", "illness": "Болезнь",
+    "suspension": "Дисквалификация", "suspended": "Дисквалификация",
+    "red card suspension": "Дисквалификация после красной карточки",
+    "not match fit": "Не набрал игровую форму", "unknown": "Причина не указана",
+}
+_LOCAL_KEYS = ("localizedName", "nameRu", "ruName", "russianName")
+_TRANSLATIONS = ("translations", "nameTranslations", "localizedNames")
+
+
+def _key(value):
+    value = unicodedata.normalize("NFC", str(value or "")).strip().casefold()
+    return re.sub(r"\s+", " ", value)
+
+
+def sofascore_ru_translation(value, kind="name"):
+    """Выбирает именно русское имя из исходного payload SofaScore."""
+    if not isinstance(value, dict):
+        return ""
+    translations = value.get("fieldTranslations") or {}
+    if isinstance(translations, dict):
+        fields = ("shortNameTranslation", "nameTranslation") if kind == "short" else ("nameTranslation", "shortNameTranslation")
+        for field in fields:
+            item = translations.get(field)
+            if isinstance(item, dict):
+                candidate = item.get("ru") or item.get("ru-RU") or item.get("ru_RU")
+                if candidate:
+                    return str(candidate).strip()
+            elif isinstance(item, str) and item.strip():
+                return item.strip()
+    for key in ("localizedName", "nameRu", "ruName", "russianName"):
+        if value.get(key):
+            return str(value[key]).strip()
+    for field in ("translations", "nameTranslations", "localizedNames"):
+        item = value.get(field)
+        if isinstance(item, dict):
+            for key in ("ru", "ru-RU", "ru_RU", "russian"):
+                candidate = item.get(key)
+                if isinstance(candidate, dict):
+                    candidate = candidate.get("name") or candidate.get("shortName")
+                if candidate:
+                    return str(candidate).strip()
+    return ""
+
+
+def _from_localized(value):
+    if not isinstance(value, dict):
+        return value
+    direct = sofascore_ru_translation(value)
+    if direct:
+        return direct
+    for key in _LOCAL_KEYS:
+        candidate = value.get(key)
+        if candidate:
+            return candidate
+    for field in _TRANSLATIONS:
+        translations = value.get(field)
+        if isinstance(translations, dict):
+            for key in ("ru", "ru-RU", "ru_RU", "russian"):
+                if translations.get(key):
+                    return translations[key]
+    return value.get("name") or value.get("shortName") or value.get("nameCode") or ""
+
+
+def ru_name(value, kind="name"):
+    direct = sofascore_ru_translation(value)
+    if direct:
+        return direct
+    raw = _from_localized(value)
+    text = str(raw or "").strip()
+    if not text or re.search(r"[А-Яа-яЁё]", text):
+        return text
+    key = _key(text)
+    table = _COMPETITIONS if kind == "competition" else _PLAYER_NAMES if kind == "player" else _TEAM_NAMES
+    resolved = table.get(key)
+    if not resolved:
+        # Keep the existing canonical source-name table as a precise fallback.
+        for entry in CANONICAL_NAMES:
+            if any(_key(source) == key for source in entry.get("source", [])):
+                resolved = str(entry.get("ru") or text)
+                break
+    if not resolved:
+        # Reuse exact corrections from the shared glossary where source spellings match.
+        for entry in GLOSSARY:
+            if _key(entry.get("bad")) == key:
+                resolved = str(entry.get("good") or text)
+                break
+    # Do not publish a guessed transliteration: unknown source names remain intact
+    # until the configured Gemini Free pool checks them.
+    resolved = resolved or text
+    _record_name_fallback(text, resolved)
+    return resolved
+
+
+_NAME_FALLBACK_AUDIT = []
+
+
+def _record_name_fallback(source, candidate):
+    entry = {"source": str(source or "").strip(), "candidate": str(candidate or "").strip()}
+    if entry["source"] and entry["candidate"] and entry not in _NAME_FALLBACK_AUDIT:
+        _NAME_FALLBACK_AUDIT.append(entry)
+        if len(_NAME_FALLBACK_AUDIT) > 500:
+            del _NAME_FALLBACK_AUDIT[:-500]
+
+
+def take_name_fallbacks():
+    """Returns and clears names that did not come from SofaScore Russian fields."""
+    entries = list(_NAME_FALLBACK_AUDIT)
+    _NAME_FALLBACK_AUDIT.clear()
+    return entries
+
+
+
+def ru_injury(value):
+    text = str(_from_localized(value) or "").strip()
+    if not text:
+        return "Причина не указана"
+    key = _key(text)
+    if key == "injury":
+        return "Травма"
+    if key in _INJURIES:
+        return _INJURIES[key]
+    for english, russian in _INJURIES.items():
+        if key.startswith(english + " "):
+            return russian
+    if "injury" in key:
+        body = re.sub(r"\s+injury$", "", text, flags=re.I)
+        return "Травма: " + ru_name(body, "player")
+    if key in {"unknown", "not available", "n/a"}:
+        return "Причина не указана"
+    return ru_name(text, "player")
+
