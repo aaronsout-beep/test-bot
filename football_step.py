@@ -89,6 +89,11 @@ def resolve_player(api):
 
 def _current_team_candidates(player_row):
     current_year = now_utc().year
+    player = player_row.get("player") or {}
+    profile_team = player.get("team") or {}
+    if profile_team.get("id"):
+        return [profile_team]
+
     candidates = []
     for stat in player_row.get("statistics") or []:
         team = stat.get("team") or {}
@@ -99,11 +104,12 @@ def _current_team_candidates(player_row):
         if season and season < current_year - 1:
             continue
         candidates.append((season, team))
+
+    # A player may have historical statistics for multiple clubs in the same
+    # season. The search must follow one current club, so use only the newest
+    # eligible team entry returned by the provider.
     candidates.sort(key=lambda pair: pair[0], reverse=True)
-    unique = {}
-    for season, team in candidates:
-        unique.setdefault(str(team.get("id")), team)
-    return list(unique.values())
+    return [candidates[0][1]] if candidates else []
 
 def _next_fixture(api, player_row):
     candidates = []
@@ -112,42 +118,97 @@ def _next_fixture(api, player_row):
         print("Не удалось определить клуб игрока из его профиля/статистики SofaScore.")
         return None
 
-    print("Ищу ближайшие матчи игрока по командам SofaScore: " + ", ".join(
+    print("Ищу будущие, текущие и недавно завершённые матчи клуба игрока SofaScore: " + ", ".join(
         f"{team.get('name') or 'команда'} (ID {team.get('id')})" for team in teams
     ))
     now = now_utc()
+    live_statuses = {"1H", "2H", "HT", "ET", "BT", "P", "LIVE", "INT"}
+    final_statuses = {"FT", "AET", "PEN"}
+
+    def add_if_relevant(row, tracked_team):
+        fixture = row.get("fixture") or {}
+        fixture_id = fixture.get("id")
+        status = (fixture.get("status") or {}).get("short")
+        date = parse_dt(fixture.get("date"))
+        if not fixture_id or not date:
+            return False
+        is_live = status in live_statuses
+        is_final = status in final_statuses and timedelta(0) <= now - date <= timedelta(hours=5)
+        is_future = status in {"NS", "TBD"} and date > now
+        if not (is_live or is_final or is_future):
+            return False
+        row["_tracked_player_team_id"] = int(tracked_team["id"])
+        priority = 0 if is_live else 1 if is_final else 2
+        # Prefer the newest recently finished event; for future fixtures take
+        # the earliest kickoff. Live fixtures always have the highest priority.
+        ordering = -date.timestamp() if is_final else date.timestamp()
+        candidates.append((priority, ordering, row))
+        home = (row.get("teams") or {}).get("home") or {}
+        away = (row.get("teams") or {}).get("away") or {}
+        print(
+            f"Подходящее событие для team_id={tracked_team['id']}: "
+            f"fixture_id={fixture_id}, status={status}, "
+            f"{home.get('name') or 'хозяева'} — {away.get('name') or 'гости'}."
+        )
+        return is_live
+
     for team in teams:
-        try:
-            # Шаг запускается по часовому расписанию. Обходим кэш именно для
-            # списка ближайших матчей, чтобы отрицательный/устаревший ответ
-            # прошлой проверки не скрывал уже появившийся матч.
-            rows = api.get("fixtures", {
-                "team": team["id"], "next": 5, "timezone": "Europe/Moscow"
-            }, ttl=3600, force=True)
-        except FootballAPIError as exc:
-            print(f"Не удалось получить ближайшие матчи команды {team.get('name') or team['id']}: {exc}")
-            continue
-        print(f"SofaScore вернул ближайших событий для {team.get('name') or team['id']}: {len(rows)}.")
+        if isinstance(api, SofaScore):
+            try:
+                rows = api.get("fixtures", {"team": team["id"], "span": "both",
+                                            "timezone": "Europe/Moscow"},
+                               ttl=600, force=True)
+            except FootballAPIError as exc:
+                print(f"Не удалось получить события команды {team.get('name') or team['id']}: {exc}")
+                rows = []
+        else:
+            rows = []
+            for span in ("next", "last"):
+                try:
+                    rows.extend(api.get("fixtures", {
+                        "team": team["id"], span: 5, "timezone": "Europe/Moscow"
+                    }, ttl=3600, force=True))
+                except FootballAPIError as exc:
+                    print(f"Не удалось получить события команды {team.get('name') or team['id']} ({span}): {exc}")
+
+        unique_rows = {}
         for row in rows:
-            fixture = row.get("fixture") or {}
-            status = (fixture.get("status") or {}).get("short")
-            date = parse_dt(fixture.get("date"))
-            if status not in {"NS", "TBD"}:
-                print(f"Отбрасываю fixture_id={fixture.get('id')}: статус {status or 'неизвестен'}, это не будущий матч.")
-                continue
-            if not date or date <= now:
-                print(f"Отбрасываю fixture_id={fixture.get('id')}: время начала отсутствует или уже прошло.")
-                continue
-            if not fixture.get("id"):
-                print("Пропускаю событие SofaScore без ID матча.")
-                continue
-            row["_tracked_player_team_id"] = int(team["id"])
-            candidates.append((date, row))
+            fixture_id = (row.get("fixture") or {}).get("id")
+            if fixture_id:
+                unique_rows[str(fixture_id)] = row
+        print(f"Событий команды {team.get('name') or team['id']} получено: {len(unique_rows)}.")
+        for row in unique_rows.values():
+            add_if_relevant(row, team)
+
+    # Team pages and their scraper fallback can omit an event while it is live.
+    # Ask SofaScore's live feed too, then keep only games involving the tracked team.
+    if isinstance(api, SofaScore) and not any(candidate[0] == 0 for candidate in candidates):
+        try:
+            live_rows = api.get("fixtures", {"live": True}, ttl=60, force=True)
+            matched_live = 0
+            for row in live_rows:
+                event_teams = row.get("teams") or {}
+                home = event_teams.get("home") or {}
+                away = event_teams.get("away") or {}
+                for team in teams:
+                    if str(team.get("id")) in {str(home.get("id")), str(away.get("id"))}:
+                        if add_if_relevant(row, team):
+                            matched_live += 1
+                        break
+            print(f"В общей live-ленте SofaScore найдено матчей отслеживаемых команд: {matched_live}.")
+        except FootballAPIError as exc:
+            print(f"Не удалось получить общую live-ленту SofaScore: {exc}")
 
     if not candidates:
-        print("Подходящий будущий матч (статус NS/TBD) в ответах SofaScore не найден.")
+        print("Для указанной команды не найдены будущие, текущие или недавние завершённые события.")
         return None
-    return min(candidates, key=lambda x: x[0])[1]
+    selected = min(candidates, key=lambda item: (item[0], item[1]))[2]
+    selected_fixture = selected.get("fixture") or {}
+    print(
+        f"Выбран fixture_id={selected_fixture.get('id')} "
+        f"со статусом {(selected_fixture.get('status') or {}).get('short')}."
+    )
+    return selected
 
 def _fixture_ids(fixture):
     fx = fixture.get("fixture") or {}
@@ -192,7 +253,12 @@ def _last_results(api, team_id):
         if status in {"FT", "AET", "PEN"}:
             teams, goals = row.get("teams") or {}, row.get("goals") or {}
             done.append(f"{(teams.get('home') or {}).get('name','?')} {goals.get('home','-')}:{goals.get('away','-')} {(teams.get('away') or {}).get('name','?')}")
-    return "\n".join(f"• {match}" for match in done[-3:]) if done else "• Нет доступных завершённых матчей"
+    lines = []
+    for match in done[-3:]:
+        wrapped = textwrap.wrap(match, width=36, break_long_words=False) or [match]
+        lines.append("• " + wrapped[0])
+        lines.extend("  " + line for line in wrapped[1:])
+    return "\n".join(lines) if lines else "• Нет доступных\n  завершённых\n  матчей"
 
 def _coverage(api, league_id, season):
     if not league_id:
@@ -243,33 +309,61 @@ def _predictions(api, fixture_id, league_id=None, season=None):
         pct = str(percentages or "")
     return _safe(pred.get("advice"), "Прогноз не предоставлен"), pct
 
-def _injuries_summary(api, fixture_id, home_id, away_id, league_id=None, season=None):
+def _short_player_name(value):
+    parts = str(value or "Игрок").strip().split()
+    if len(parts) < 2 or parts[0].endswith("."):
+        return " ".join(parts)
+    return f"{parts[0][0].upper()}. {' '.join(parts[1:])}"
+
+def _injuries_summary(api, fixture_id, team_id, league_id=None, season=None):
     if league_id and season and not _coverage(api, league_id, season).get("injuries"):
-        return "Данные о травмах и дисквалификациях недоступны у источника"
+        return "Нет данных об отсутствующих игроках", 0
     rows = api.get("injuries", {"fixture": fixture_id}, ttl=14400)
-    parts = []
+    entries = []
     for row in rows:
         team = row.get("team") or {}
-        player = row.get("player") or {}
-        if str(team.get("id")) not in {str(home_id), str(away_id)}:
+        if str(team.get("id")) != str(team_id):
             continue
-        reason = player.get("reason") or player.get("type") or "причина не указана"
-        parts.append(f"{team.get('name','Команда')}: {player.get('name','Игрок')} — {reason}")
-    return "\n".join(f"• {part}" for part in parts[:5]) if parts else "Нет отсутствующих, указанных SofaScore"
+        player = row.get("player") or {}
+        reason = player.get("reason") or player.get("type") or "Причина не указана"
+        entries.append(f"• {_short_player_name(player.get('name'))}: {reason}")
+    total = len(entries)
+    visible = entries[:5]
+    if total > 5 and visible:
+        visible[-1] += " и др."
+    lines = []
+    for entry in visible:
+        lines.extend(textwrap.wrap(entry, width=54 if total > 5 else 38, subsequent_indent="  ", break_long_words=False) or [entry])
+    return ("\n".join(lines) if lines else "Нет отсутствующих по данным SofaScore"), total
 
 def _lineup_lists(rows, team_id):
     team_row = next((r for r in rows if str((r.get("team") or {}).get("id")) == str(team_id)), None)
     if not team_row:
         return "", "", "Состав пока не опубликован"
-    def fmt(item):
-        p = item.get("player") or {}
-        num = p.get("number")
-        return (f"{num}. " if num is not None else "") + str(p.get("name") or "Игрок")
-    starter_names = [fmt(r) for r in team_row.get("startXI") or []]
-    bench_names = [fmt(r) for r in team_row.get("substitutes") or []]
-    starters = "\n".join(" • ".join(starter_names[i:i+3]) for i in range(0, len(starter_names), 3))
-    bench = "\n".join(" • ".join(bench_names[i:i+3]) for i in range(0, len(bench_names), 3))
-    return starters, bench, "Состав SofaScore"
+
+    def surname(item):
+        player = item.get("player") or {}
+        name = str(player.get("name") or player.get("shortName") or "Игрок").strip()
+        return name.split()[-1] if name else "Игрок"
+
+    starter_names = [surname(row) for row in team_row.get("startXI") or []]
+    bench_names = [surname(row) for row in team_row.get("substitutes") or []]
+
+    def pack_surnames(names, max_chars=46):
+        lines = []
+        current = ""
+        for name in names:
+            candidate = f"{current} • {name}" if current else name
+            if current and len(candidate) > max_chars:
+                lines.append(current)
+                current = name
+            else:
+                current = candidate
+        if current:
+            lines.append(current)
+        return "\n".join(lines)
+
+    return pack_surnames(starter_names), pack_surnames(bench_names), "Состав SofaScore"
 
 def _event_lines(api, fixture_id, league_id=None, season=None):
     if league_id and season and not (_coverage(api, league_id, season).get("fixtures") or {}).get("events"):
@@ -425,14 +519,20 @@ def _pre_match(api, tracked, fixture):
     fx, teams, league = _fixture_ids(fixture)
     fixture_id = fx.get("id")
     home, away = teams.get("home") or {}, teams.get("away") or {}
+    tracked_team_id = tracked.get("team_id")
+    tracked_team = next((team for team in (home, away)
+                         if str(team.get("id")) == str(tracked_team_id)), {})
+    tracked_team_id = tracked_team.get("id") or tracked_team_id
+    tracked_team_name = tracked_team.get("name") or "Команда игрока"
     prediction, percent = _predictions(api, fixture_id, league.get("id"), league.get("season"))
-    home_results = _last_results(api, home.get("id"))
-    away_results = _last_results(api, away.get("id"))
-    results = (
-        f"{home.get('name','Хозяева')}:\n{home_results}\n\n"
-        f"{away.get('name','Гости')}:\n{away_results}"
-    )
-    injuries = _injuries_summary(api, fixture_id, home.get("id"), away.get("id"), league.get("id"), league.get("season"))
+    match_results = _last_results(api, tracked_team_id) if tracked_team_id else "• Нет данных о команде игрока"
+    matches_panel = "\n".join(["Предыдущие матчи", tracked_team_name, "", *match_results.splitlines()])
+    injury_results, injury_count = _injuries_summary(
+        api, fixture_id, tracked_team_id, league.get("id"), league.get("season")
+    ) if tracked_team_id else ("Нет данных об отсутствующих игроках", 0)
+    injuries_panel = "\n".join([
+        "Травмы и дисквалификации", tracked_team_name, "", *injury_results.splitlines()
+    ])
     standings = _standings(api, league.get("id"), league.get("season"), [home.get("id"), away.get("id")], league.get("season_id"))
     logos = {
         "home_logo": get_team_logo(api, home.get("id"), home.get("logo")),
@@ -440,10 +540,11 @@ def _pre_match(api, tracked, fixture):
     }
     card = render_card("01_match_day.svg", {
         "ТУРНИР": _safe(league.get("name")), "НОМЕР_ТУРА": _safe(league.get("round"), "Этап не указан"),
-        "ПАРА_КОМАНД": f"{_safe(home.get('name'))} (дома) — {_safe(away.get('name'))} (в гостях)",
+        "КОМАНДА_ДОМА": _safe(home.get("name")), "КОМАНДА_ГОСТЕЙ": _safe(away.get("name")),
+        "ПАРА_КОМАНД": f"{_safe(home.get('name'))} - {_safe(away.get('name'))}",
         "ДАТА": msk_date(fx.get("date")), "ВРЕМЯ_МСК": msk_time(fx.get("date")),
-        "ПРОГНОЗ": prediction.replace("SofaScore:", "SofaScore:\n", 1), "ВЕРОЯТНОСТИ_ИСХОДА": percent,
-        "ПОСЛЕДНИЕ_3_МАТЧА": results, "ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ": injuries,
+        "ПРЕДЫДУЩИЕ_МАТЧИ": matches_panel,
+        "ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ": injuries_panel, "ЧИСЛО_ТРАВМ": injury_count,
     }, images=logos, output_name=f"match_{fixture_id}.png")
     round_name = league.get("round") or "этап не указан"
     caption = (
@@ -451,7 +552,9 @@ def _pre_match(api, tracked, fixture):
         f"⚔️ {_html(home.get('name'))} (дома) — {_html(away.get('name'))} (в гостях)\n"
         f"🏁 {_html(league.get('name'))}, {_html(round_name)}\n"
         f"📆 {msk_date(fx.get('date'))}\n⏰ {msk_time(fx.get('date'))}\n\n"
-        f"🏆 <b>Турнирное положение:</b>\n{_html(standings)}"
+        f"🏆 <b>Турнирное положение:</b>\n{_html(standings)}\n\n"
+        f"🔮 <b>Прогноз SofaScore:</b> {_html(prediction)}"
+        f"{(' — ' + _html(percent)) if percent else ''}"
     )
     return publish_photo(card, caption)
 
@@ -461,7 +564,19 @@ def _lineup_post(api, tracked, fixture, rows, selected_team, status):
     team = teams.get("home") if str((teams.get("home") or {}).get("id")) == str(team_id) else teams.get("away")
     opponent = teams.get("away") if team is teams.get("home") else teams.get("home")
     starters, bench, lineup_status = _lineup_lists(rows, team_id)
-    name = tracked.get("player_name") or "Игрок"
+    name = str(tracked.get("player_name") or "").strip()
+    if not name or name.casefold() == "игрок":
+        for lineup_team in rows:
+            roster = (lineup_team.get("startXI") or []) + (lineup_team.get("substitutes") or [])
+            player_entry = next(
+                (entry.get("player") or {} for entry in roster
+                 if str((entry.get("player") or {}).get("id")) == str(tracked.get("player_id"))),
+                {},
+            )
+            if player_entry.get("name") or player_entry.get("shortName"):
+                name = str(player_entry.get("name") or player_entry.get("shortName")).strip()
+                break
+    name = name or "Игрок"
     if status == "starter":
         headline = f"✅ <b>{_html(name)}</b> в стартовом составе!"
     elif status == "bench":
@@ -474,13 +589,17 @@ def _lineup_post(api, tracked, fixture, rows, selected_team, status):
         headline = f"🚑 <b>{_html(name)}</b> не попал в заявку: {_html(reason)}"
     card = render_card("02_starting_xi.svg", {
         "КОМАНДА": _safe((team or {}).get("name")), "СОПЕРНИК": _safe((opponent or {}).get("name")),
-        "ТУРНИР": _safe(league.get("name")), "ДАТА": msk_date(fx.get("date")),
-        "ВРЕМЯ_МСК": msk_time(fx.get("date")), "СХЕМА": _safe((selected_team or {}).get("formation")),
-        "ИГРОКИ_СТАРТОВОГО_СОСТАВА": starters or "Состав не опубликован",
+        "ТУРНИР": _safe(league.get("name")),
+        "МАТЧ_ДАТА_ВРЕМЯ": f"{msk_date(fx.get('date'))} · {msk_time(fx.get('date')).removesuffix(' МСК')}",
+        "СХЕМА": _safe((selected_team or {}).get("formation")),
         "СПИСОК_ЗАПАСНЫХ": bench or "Список запасных не опубликован",
-        "СТАТУС": "Состав SofaScore",
-    }, images={"lineup_home": get_team_logo(api, (team or {}).get("id"), (team or {}).get("logo"))},
-       output_name=f"xi_{fx.get('id')}.png")
+    }, images={"home_logo": get_team_logo(api, (team or {}).get("id"), (team or {}).get("logo"))}, lineup={
+        "formation": (selected_team or {}).get("formation"),
+        "players": [
+            {"player": item.get("player") or {}}
+            for item in ((selected_team or {}).get("startXI") or [])
+        ],
+    }, output_name=f"xi_{fx.get('id')}.png")
     caption = (
         f"{headline}\n\n⚔️ {_html((team or {}).get('name'))} — "
         f"{_html((opponent or {}).get('name'))}\n"
@@ -496,7 +615,7 @@ def run_football_step():
     player_row = resolve_player(api)
     player = player_row.get("player") or {}
     player_id = str(player.get("id"))
-    player_name = player.get("name") or os.environ.get("FOOTBALL_PLAYER_TAG", "Игрок")
+    player_name = (player.get("name") or " ".join(filter(None, (player.get("firstName"), player.get("lastName")))) or player.get("shortName") or os.environ.get("FOOTBALL_PLAYER_TAG") or "Игрок")
     now = now_utc()
     previous_discovery = parse_dt(state.get("last_discovery_at"))
     print(
@@ -535,44 +654,55 @@ def run_football_step():
         if not kickoff:
             print(f"Пропускаю сохранённый fixture_id={fixture_key}: время начала отсутствует или некорректно.")
             continue
+
         now = now_utc()
-        remaining_before_refresh = kickoff - now
-        # Avoid checking fixture details while the match is still more than 12 hours away.
-        if remaining_before_refresh > timedelta(hours=1):
-            if tracked.get("pre_posted") or remaining_before_refresh > timedelta(hours=12):
-                reason = "анонс уже опубликован" if tracked.get("pre_posted") else "до матча больше 12 часов"
-                print(f"fixture_id={fixture_key}: пока не публикую анонс ({reason}; до начала {remaining_before_refresh}).")
-                continue
-            last_pre_check = parse_dt(tracked.get("last_pre_check"))
-            if last_pre_check and now - last_pre_check < timedelta(minutes=30):
-                print(f"fixture_id={fixture_key}: повторная проверка анонса отложена, прошло меньше 30 минут.")
-                continue
-            tracked["last_pre_check"] = now.isoformat()
-            write_state(state)
-            fixture = api.fixture(tracked["fixture_id"], force=False)
-        else:
-            fixture = api.fixture(tracked["fixture_id"], force=True)
+        remaining = kickoff - now
+        # До старта проверяем события в пределах 12 часов; это позволяет
+        # сразу заметить состав, если SofaScore опубликует его заранее.
+        if remaining > timedelta(hours=12):
+            print(f"fixture_id={fixture_key}: до матча больше 12 часов; пока нет проверок публикации.")
+            continue
+        fixture = api.fixture(tracked["fixture_id"], force=True)
         if not fixture:
             print(f"fixture_id={fixture_key} пока отсутствует в API.")
             continue
         fx, teams, league = _fixture_ids(fixture)
         status_short = (fx.get("status") or {}).get("short")
         now = now_utc()
-        # Pre-match post: first five-minute workflow tick at/after T-12h.
-        if status_short in {"NS", "TBD"} and not tracked.get("pre_posted") and timedelta(0) < kickoff - now <= timedelta(hours=12):
+        scheduled_statuses = {"NS", "TBD"}
+        live_statuses = {"1H", "2H", "HT", "ET", "BT", "P", "LIVE", "INT"}
+        final_statuses = {"FT", "AET", "PEN"}
+        is_live = status_short in live_statuses
+
+        if is_live:
+            tracked["last_live_at"] = now.isoformat()
+            write_state(state)
+
+        # Предматчевый анонс: от T-12h до T-1h включительно.
+        remaining = kickoff - now
+        if (status_short in scheduled_statuses and not tracked.get("pre_posted")
+                and timedelta(hours=1) <= remaining <= timedelta(hours=12)):
             if _pre_match(api, tracked, fixture):
                 tracked["pre_posted"] = True
                 write_state(state)
                 print(f"Анонс матча fixture_id={fixture_key} опубликован.")
             else:
                 print(f"Анонс матча fixture_id={fixture_key} не опубликован: отправка фото/поста не подтвердилась.")
-        # Query only during the last hour; API lineups become available around T-20 to T-40.
-        remaining = kickoff - now
-        if status_short in {"NS", "TBD"} and not tracked.get("lineup_posted") and timedelta(0) < remaining <= timedelta(hours=1):
+        elif status_short in scheduled_statuses and not tracked.get("pre_posted") and remaining < timedelta(hours=1):
+            print(f"fixture_id={fixture_key}: окно предматчевого анонса закрыто (до начала меньше 1 часа).")
+
+        # Проверяем состав в пределах 12-часового окна и во время игры.
+        # Как только источник сообщает завершённый статус, состав уже не публикуем.
+        if (not tracked.get("lineup_posted")
+                and (status_short in scheduled_statuses or is_live)
+                and (is_live or remaining <= timedelta(hours=12))):
             last = parse_dt(tracked.get("last_lineup_check"))
-            if not last or now - last >= timedelta(minutes=15):
+            if not last or now - last >= timedelta(minutes=45):
                 tracked["last_lineup_check"] = now.isoformat()
-                rows, selected_team, lineup_status = _fixture_lineup(api, tracked["fixture_id"], tracked["player_id"], league.get("id"), league.get("season"), tracked.get("team_id"))
+                rows, selected_team, lineup_status = _fixture_lineup(
+                    api, tracked["fixture_id"], tracked["player_id"],
+                    league.get("id"), league.get("season"), tracked.get("team_id")
+                )
                 write_state(state)
                 if lineup_status in {"starter", "bench"}:
                     ok = _lineup_post(api, tracked, fixture, rows, selected_team, lineup_status)
@@ -583,30 +713,39 @@ def run_football_step():
                     else:
                         print(f"Пост о составе fixture_id={fixture_key} не отправлен.")
                 elif rows and selected_team:
-                    # Official lineup exists; an omitted player may be announced only with a documented reason.
                     result = _lineup_post(api, tracked, fixture, rows, selected_team, "absent")
                     if result:
                         tracked["lineup_posted"] = True
                         write_state(state)
                         print(f"Пост о заявке игрока для fixture_id={fixture_key} опубликован.")
                     else:
-                        print(f"Пост о заявке игрока для fixture_id={fixture_key} не отправлен.")
+                        print(f"Состав опубликован, но подтверждённая причина отсутствия игрока пока не найдена.")
                 else:
                     print(f"Состав fixture_id={fixture_key} пока не опубликован в SofaScore; проверю снова позже.")
             else:
-                print(f"fixture_id={fixture_key}: состав уже проверялся менее 15 минут назад.")
-        elif not tracked.get("lineup_posted") and status_short not in {"NS", "TBD"}:
-            print(f"fixture_id={fixture_key}: проверку состава пропускаю из-за статуса матча {status_short or 'неизвестен'}.")
-        if status_short in {"FT", "AET", "PEN"} and not tracked.get("final_posted"):
-            if _post_match(api, tracked, fixture, state):
+                print(f"fixture_id={fixture_key}: состав проверялся менее 45 минут назад.")
+
+        if status_short in final_statuses and not tracked.get("final_posted") and not tracked.get("final_expired"):
+            # last_live_at — консервативная верхняя граница времени после финального свистка:
+            # игра завершилась после последней проверки, когда она ещё шла.
+            last_live = parse_dt(tracked.get("last_live_at"))
+            elapsed_since_reference = now - (last_live or kickoff)
+            if elapsed_since_reference > timedelta(hours=5):
+                tracked["final_expired"] = True
+                write_state(state)
+                print(
+                    f"Итоговый пост fixture_id={fixture_key} пропущен: "
+                    "прошло больше 5 часов после последнего наблюдения матча в эфире/начала."
+                )
+            elif _post_match(api, tracked, fixture, state):
                 tracked["final_posted"] = True
                 tracked["finished_at"] = now.isoformat()
                 write_state(state)
                 print(f"Итоговые посты fixture_id={fixture_key} опубликованы.")
             else:
                 print(f"Итоговые посты fixture_id={fixture_key} не опубликованы.")
-        elif status_short not in {"FT", "AET", "PEN"} and not tracked.get("final_posted"):
-            print(f"fixture_id={fixture_key}: итоговый пост пока рано публиковать (статус {status_short or 'неизвестен'}).")
+        elif status_short not in final_statuses and not tracked.get("final_posted"):
+            print(f"fixture_id={fixture_key}: матч ещё не завершён (статус {status_short or 'неизвестен'}).")
     # Retain recent final fixture IDs to prevent duplicate discovery and keep state small.
     current = state.get("fixtures", {})
     if len(current) > 30:
