@@ -11695,7 +11695,10 @@ def main():
     print(f"▶ Шаг {args.step} | {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
     published_state_exists = Path(PUBLISHED_FILE).exists()
     published = load_published()
-    print(f"  Уже опубликовано ID в кэше: {len(published)}")
+    if args.step == 5:
+        print("  Кэш published_ids.json к футбольному шагу не применяется.")
+    else:
+        print(f"  Уже опубликовано ID в кэше: {len(published)}")
     if args.step != 5 and REQUIRE_PUBLISHED_CACHE and not published_state_exists:
         print(
             "  published_ids.json не восстановлен — запуск остановлен, "
