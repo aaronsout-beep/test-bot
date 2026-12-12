@@ -195,20 +195,25 @@ def _last_results(api, team_id):
     return "\n".join(f"• {match}" for match in done[-3:]) if done else "• Нет доступных завершённых матчей"
 
 def _coverage(api, league_id, season):
-    if not league_id or not season:
+    if not league_id:
         return {}
     if isinstance(api, SofaScore):
         return {"standings": True, "predictions": True, "injuries": True,
                 "fixtures": {"lineups": True, "events": True, "statistics_players": True}}
+    if not season:
+        return {}
     rows = api.get("leagues", {"id": league_id, "season": season}, ttl=86400)
     return (rows[0].get("league") or {}).get("coverage") or {} if rows else {}
 
-def _standings(api, league_id, season, team_ids=None):
-    if not league_id or not season:
+def _standings(api, league_id, season, team_ids=None, season_id=None):
+    if not league_id or (not season and not season_id):
         return "Турнирная таблица недоступна"
     if not _coverage(api, league_id, season).get("standings"):
         return "Турнирная таблица недоступна у выбранного источника"
-    rows = api.get("standings", {"league": league_id, "season": season}, ttl=3600)
+    standing_params = {"league": league_id, "season": season}
+    if season_id:
+        standing_params["seasonId"] = season_id
+    rows = api.get("standings", standing_params, ttl=3600)
     if not rows:
         return "Положение в таблице не предоставлено"
     league = rows[0].get("league") or {}
@@ -351,11 +356,12 @@ def _post_match(api, tracked, fixture, state):
             except (TypeError, ValueError):
                 pass
     best, rating = (max(rated) if rated else ("Лучший игрок не указан", ""))
-    standings = _standings(api, league.get("id"), league.get("season"), [home.get("id"), away.get("id")])
+    standings = _standings(api, league.get("id"), league.get("season"), [home.get("id"), away.get("id")], league.get("season_id"))
     team_text = f"{home.get('name','Хозяева')} — {away.get('name','Гости')}"
     card = render_card("03_full_time.svg", {
         "ТУРНИР": _safe(league.get("name")), "НОМЕР_ТУРА": _safe(league.get("round"), "Этап не указан"),
         "ХОЗЯЕВА": _safe(home.get("name")), "СЧЁТ": score, "ГОСТИ": _safe(away.get("name")),
+        "ПАРА_СЧЁТ": f"{_safe(home.get('name'))}  {score}  {_safe(away.get('name'))}",
         "ДАТА": msk(fx.get("date")), "СТАДИОН": _safe((fx.get("venue") or {}).get("name")),
         "АВТОРЫ_ГОЛОВ_И_АССИСТЫ": goals_text, "КЛЮЧЕВЫЕ_СОБЫТИЯ": "Матч завершён",
         "ЖЁЛТЫЕ_И_КРАСНЫЕ": cards, "ИГРОК": best, "ОЦЕНКА": rating,
@@ -427,7 +433,7 @@ def _pre_match(api, tracked, fixture):
         f"{away.get('name','Гости')}:\n{away_results}"
     )
     injuries = _injuries_summary(api, fixture_id, home.get("id"), away.get("id"), league.get("id"), league.get("season"))
-    standings = _standings(api, league.get("id"), league.get("season"), [home.get("id"), away.get("id")])
+    standings = _standings(api, league.get("id"), league.get("season"), [home.get("id"), away.get("id")], league.get("season_id"))
     logos = {
         "home_logo": get_team_logo(api, home.get("id"), home.get("logo")),
         "away_logo": get_team_logo(api, away.get("id"), away.get("logo")),
@@ -436,9 +442,8 @@ def _pre_match(api, tracked, fixture):
         "ТУРНИР": _safe(league.get("name")), "НОМЕР_ТУРА": _safe(league.get("round"), "Этап не указан"),
         "ПАРА_КОМАНД": f"{_safe(home.get('name'))} (дома) — {_safe(away.get('name'))} (в гостях)",
         "ДАТА": msk_date(fx.get("date")), "ВРЕМЯ_МСК": msk_time(fx.get("date")),
-        "ПРОГНОЗ": prediction, "ВЕРОЯТНОСТИ_ИСХОДА": percent,
+        "ПРОГНОЗ": prediction.replace("SofaScore:", "SofaScore:\n", 1), "ВЕРОЯТНОСТИ_ИСХОДА": percent,
         "ПОСЛЕДНИЕ_3_МАТЧА": results, "ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ": injuries,
-        "ПОЛОЖЕНИЕ_КОМАНД": standings,
     }, images=logos, output_name=f"match_{fixture_id}.png")
     round_name = league.get("round") or "этап не указан"
     caption = (
@@ -446,8 +451,7 @@ def _pre_match(api, tracked, fixture):
         f"⚔️ {_html(home.get('name'))} (дома) — {_html(away.get('name'))} (в гостях)\n"
         f"🏁 {_html(league.get('name'))}, {_html(round_name)}\n"
         f"📆 {msk_date(fx.get('date'))}\n⏰ {msk_time(fx.get('date'))}\n\n"
-        f"🔮 <b>Прогноз SofaScore:</b> {_html(prediction)}"
-        f"{(' — ' + _html(percent)) if percent else ''}"
+        f"🏆 <b>Турнирное положение:</b>\n{_html(standings)}"
     )
     return publish_photo(card, caption)
 
