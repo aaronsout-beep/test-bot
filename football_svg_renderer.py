@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import html
+import math
 import re
 from pathlib import Path
 
@@ -58,6 +59,59 @@ def _activity_chart(metrics):
     return "".join(pieces)
 
 
+def _lineup_pitch(lineup):
+    lineup = lineup or {}
+    players = lineup.get("players") or []
+    formation = str(lineup.get("formation") or "")
+    counts = [int(value) for value in re.findall(r"\d+", formation)]
+    if not players:
+        return '<text x="540" y="735" text-anchor="middle" fill="#F4F6F8" font-family="Arial" font-size="38">Стартовый состав пока недоступен</text>'
+
+    if len(counts) < 1 or sum(counts) != len(players) - 1:
+        outfield = len(players) - 1
+        counts = [max(1, round(outfield / 3)) for _ in range(3)]
+        while sum(counts) > outfield:
+            counts[-1] -= 1
+            if counts[-1] <= 0:
+                counts.pop()
+        while sum(counts) < outfield:
+            counts[-1] += 1
+    goalkeeper = players[:1]
+    cursor = 1
+    groups = []
+    for count in counts:
+        groups.append(players[cursor:cursor + count])
+        cursor += count
+    if cursor < len(players):
+        groups[-1].extend(players[cursor:])
+
+    rows = []
+    field_top, field_bottom = 500.0, 855.0
+    for index, group in enumerate(reversed(groups)):
+        y = field_top if len(groups) == 1 else field_top + (field_bottom - field_top) * index / (len(groups) - 1)
+        rows.append((group, y))
+    rows.append((goalkeeper, 962.0))
+
+    pieces = ['<g font-family="Arial" text-anchor="middle">']
+    for group, y in rows:
+        count = len(group)
+        if not count:
+            continue
+        cell_width = 850.0 / max(1, count)
+        for index, item in enumerate(group):
+            player = item.get("player") or {}
+            full_name = str(player.get("name") or "Игрок").strip()
+            surname = full_name.split()[-1] if full_name else "Игрок"
+            x = 540.0 + (index - (count - 1) / 2) * cell_width
+            font_size = max(25, min(44, math.floor((cell_width - 12) / max(1, len(surname) * 0.58))))
+            pieces.append(
+                f'<circle cx="{x:.1f}" cy="{y:.1f}" r="13" fill="#D8B45A" stroke="#F4F6F8" stroke-width="3"/>'
+                f'<text x="{x:.1f}" y="{y + 47:.1f}" fill="#FFFFFF" font-size="{font_size}" font-weight="700">{html.escape(surname, quote=True)}</text>'
+            )
+    pieces.append("</g>")
+    return "".join(pieces)
+
+
 def _placeholder(kind):
     ASSETS.mkdir(parents=True, exist_ok=True)
     target = ASSETS / f"{kind}_placeholder.png"
@@ -76,12 +130,12 @@ def _placeholder(kind):
         )
     return target
 
-def render_card(template_name, variables, *, images=None, activity=None, output_name=None):
+def render_card(template_name, variables, *, images=None, activity=None, lineup=None, output_name=None):
     images = images or {}
     relevant_images = {
         "01_match_day.svg": (("team", "home_logo"), ("team", "away_logo")),
-        "02_starting_xi.svg": (("team", "lineup_home"),),
         "03_full_time.svg": (("team", "home_logo"), ("team", "away_logo")),
+        "02_starting_xi.svg": (("team", "home_logo"),),
         "04_player_performance.svg": (("player", "player"),),
     }.get(template_name, ())
     for kind, key in relevant_images:
@@ -92,7 +146,34 @@ def render_card(template_name, variables, *, images=None, activity=None, output_
     for key, value in variables.items():
         value_text = str(value or "—")
         placeholder = "{{" + key + "}}"
-        if key in {"ПАРА_КОМАНД", "ПАРА_СЧЁТ"}:
+        if template_name == "02_starting_xi.svg" and key in {"ТУРНИР", "МАТЧ_ДАТА_ВРЕМЯ"}:
+            tag_match = next(
+                (match for match in re.finditer(r'(<text\b(?=[^>]*data-fit-width="([0-9.]+)")[^>]*>)(.*?)</text>', svg, re.S)
+                 if placeholder in match.group(3)),
+                None,
+            )
+            if tag_match:
+                fit_width = float(tag_match.group(2))
+                units = sum(0.28 if ch in ".,:;•" else 0.30 if ch.isspace() else 0.78 if ch in "мшщжфыюМШЩЖФЫЮ" else 0.63 if ch.isupper() else 0.53 for ch in value_text)
+                fitted = max(30, min(42, math.floor(fit_width / max(units, 1))))
+                updated = re.sub(r'font-size="[0-9.]+"', f'font-size="{fitted}"', tag_match.group(1), count=1)
+                svg = svg[:tag_match.start(1)] + updated + svg[tag_match.end(1):]
+        if template_name == "01_match_day.svg" and key == "ПАРА_КОМАНД":
+            tag_match = re.search(r'<text\b(?=[^>]*data-pair-line="true")[^>]*>', svg)
+            if tag_match:
+                units = sum(0.30 if ch.isspace() else 0.78 if ch in "мшщжфыюМШЩЖФЫЮ" else 0.63 if ch.isupper() else 0.53 for ch in value_text)
+                fitted = max(36, min(72, math.floor(740 / max(units, 1))))
+                updated = re.sub(r'font-size="[0-9.]+"', f'font-size="{fitted}"', tag_match.group(0), count=1)
+                svg = svg[:tag_match.start()] + updated + svg[tag_match.end():]
+        if key in {"КОМАНДА_ДОМА", "КОМАНДА_ГОСТЕЙ"}:
+            fitted_size = max(40, min(72, round(72 * 8 / max(len(value_text), 8))))
+            svg = re.sub(
+                r'(font-size=")72(" font-weight="800">)' + re.escape(placeholder),
+                rf'\g<1>{fitted_size}\g<2>{placeholder}',
+                svg,
+                count=1,
+            )
+        elif key == "ПАРА_СЧЁТ":
             fitted_size = max(22, min(36, round(36 * 30 / max(len(value_text), 30))))
             svg = re.sub(
                 r'(font-size=")36(" font-weight="800">)' + re.escape(placeholder),
@@ -100,6 +181,43 @@ def render_card(template_name, variables, *, images=None, activity=None, output_
                 svg,
                 count=1,
             )
+        if key in {"ПРЕДЫДУЩИЕ_МАТЧИ", "ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ"} and "\n" in value_text:
+            pattern = re.compile(r"(<text\b[^>]*>)" + re.escape(placeholder) + r"(</text>)")
+            match = pattern.search(svg)
+            if match:
+                opening = match.group(1)
+                x_match = re.search(r'\bx="([^"]+)"', opening)
+                center_match = re.search(r'data-center-y="([^"]+)"', opening)
+                height_match = re.search(r'data-center-height="([^"]+)"', opening)
+                center_y = float(center_match.group(1)) if center_match else 700.0
+                available_height = float(height_match.group(1)) if height_match else 300.0
+                lines = value_text.splitlines()
+                if key == "ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ":
+                    try:
+                        injury_count = int(variables.get("ЧИСЛО_ТРАВМ", 0))
+                    except (TypeError, ValueError):
+                        injury_count = 0
+                    scale = 0.70 if injury_count >= 5 else 0.85 if injury_count == 4 else 1.0
+                    target_size = round(46 * scale)
+                else:
+                    target_size = 46
+                maximum_gap = int(available_height / max(1, len(lines) - 1))
+                line_gap = max(24, min(target_size + 2, maximum_gap))
+                body_size = max(24, min(target_size, line_gap - 2))
+                heading_size = min(44, body_size + 2)
+                first_y = center_y - line_gap * max(0, len(lines) - 1) / 2
+                opening = re.sub(r'\by="[^"]+"', f'y="{first_y:g}"', opening, count=1)
+                spans = "".join(
+                    f'<tspan x="{540 if i < 2 else (112 if line.startswith("  ") else 92)}" '
+                    + ('' if i < 2 else 'text-anchor="start" ')
+                    + f'dy="{0 if i == 0 else line_gap}"'
+                    + (f' font-size="{heading_size}" font-weight="800" fill="#D8B45A"' if i < 2
+                       else f' font-size="{body_size}" font-weight="600" fill="#F4F6F8"')
+                    + f'>{html.escape(line.strip() if i >= 2 else line, quote=True)}</tspan>'
+                    for i, line in enumerate(lines)
+                )
+                svg = svg[:match.start()] + opening + spans + match.group(2) + svg[match.end():]
+                continue
         if "\n" in value_text:
             pattern = re.compile(r"(<text\b[^>]*>)" + re.escape(placeholder) + r"(</text>)")
             match = pattern.search(svg)
@@ -107,20 +225,35 @@ def render_card(template_name, variables, *, images=None, activity=None, output_
                 opening = match.group(1)
                 x_match = re.search(r'\bx="([^"]+)"', opening)
                 x = x_match.group(1) if x_match else "92"
-                line_gap = 26 if key == "ПОСЛЕДНИЕ_3_МАТЧА" else 25 if key == "ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ" else 22 if key in {"АВТОРЫ_ГОЛОВ_И_АССИСТЫ", "ЖЁЛТЫЕ_И_КРАСНЫЕ"} else 30
+                injury_font_size = 46
+                if key == "ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ":
+                    line_count = max(1, len(value_text.splitlines()))
+                    line_gap = max(28, min(44, 255 // max(1, line_count - 1)))
+                    injury_font_size = max(28, min(46, line_gap + 2))
+                else:
+                    line_gap = 46 if key in {"ПОСЛЕДНИЕ_МАТЧИ_ДОМА", "ПОСЛЕДНИЕ_МАТЧИ_ГОСТЕЙ"} else 22 if key in {"АВТОРЫ_ГОЛОВ_И_АССИСТЫ", "ЖЁЛТЫЕ_И_КРАСНЫЕ"} else 30
                 spans = "".join(
-                    f'<tspan x="{x}" dy="{0 if i == 0 else line_gap}">{html.escape(line, quote=True)}</tspan>'
+                    f'<tspan x="{x}" dy="{0 if i == 0 else 18 if key == "ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ" and not line else line_gap}"'
+                    + (f' font-size="{injury_font_size + 2}" font-weight="800" fill="#D8B45A"'
+                       if key == "ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ" and line.strip() and not line.startswith(("•", " "))
+                       else f' font-size="{injury_font_size}"' if key == "ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ" else "")
+                    + f'>{html.escape(line, quote=True)}</tspan>'
                     for i, line in enumerate(value_text.splitlines())
                 )
                 svg = svg[:match.start()] + opening + spans + match.group(2) + svg[match.end():]
                 continue
         svg = svg.replace(placeholder, html.escape(value_text, quote=True))
+    if template_name == "02_starting_xi.svg":
+        svg = svg.replace("<!--LINEUP_PLAYERS-->", _lineup_pitch(lineup))
     svg = re.sub(r"{{[^}]+}}", "—", svg)
-    if template_name in {"01_match_day.svg", "03_full_time.svg"}:
+    if template_name == "02_starting_xi.svg":
         if images.get("home_logo"):
-            svg = svg.replace("</svg>", _image_tag(images["home_logo"], 100, 316, 64, 64, 32) + "</svg>")
+            svg = svg.replace("</svg>", _image_tag(images["home_logo"], 910, 32, 96, 96, 48) + "</svg>")
+    elif template_name in {"01_match_day.svg", "03_full_time.svg"}:
+        if images.get("home_logo"):
+            svg = svg.replace("</svg>", _image_tag(images["home_logo"], 100, 220 if template_name == "01_match_day.svg" else 316, 64, 64, 32) + "</svg>")
         if images.get("away_logo"):
-            svg = svg.replace("</svg>", _image_tag(images["away_logo"], 916, 316, 64, 64, 32) + "</svg>")
+            svg = svg.replace("</svg>", _image_tag(images["away_logo"], 916, 220 if template_name == "01_match_day.svg" else 316, 64, 64, 32) + "</svg>")
     else:
         if images.get("home_logo"):
             svg = svg.replace("</svg>", _image_tag(images["home_logo"], 875, 345, 64, 64, 32) + "</svg>")
@@ -128,8 +261,6 @@ def render_card(template_name, variables, *, images=None, activity=None, output_
             svg = svg.replace("</svg>", _image_tag(images["away_logo"], 875, 465, 64, 64, 32) + "</svg>")
     if images.get("player"):
         svg = svg.replace("</svg>", _image_tag(images["player"], 800, 294, 160, 160, 80) + "</svg>")
-    if images.get("lineup_home"):
-        svg = svg.replace("</svg>", _image_tag(images["lineup_home"], 895, 435, 80, 80, 40) + "</svg>")
     if activity is not None:
         svg = svg.replace("</svg>", _activity_chart(activity) + "</svg>")
     if re.search(r"{{[^}]+}}", svg):
