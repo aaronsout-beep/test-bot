@@ -29,6 +29,8 @@ def _event(raw):
     away = native.get("awayTeam") or {}
     home = home if isinstance(home, dict) else {}
     away = away if isinstance(away, dict) else {}
+    home_id = home.get("id") or native.get("homeTeamId")
+    away_id = away.get("id") or native.get("awayTeamId")
     tournament = native.get("tournament") or {}
     tournament = tournament if isinstance(tournament, dict) else {}
     unique = tournament.get("uniqueTournament") or {}
@@ -56,12 +58,12 @@ def _event(raw):
     return {
         "fixture": {"id": native.get("id"), "date": date,
                     "status": {"short": status_short, "long": status.get("description") or native.get("statusDescription") or ""}},
-        "teams": {"home": {"id": home.get("id") or native.get("homeTeamId"),
+         "teams": {"home": {"id": home_id,
                              "name": home.get("name") or native.get("homeTeam"),
-                             "logo": home.get("logo")},
-                  "away": {"id": away.get("id") or native.get("awayTeamId"),
+                              "logo": home.get("logo") or (f"https://img.sofascore.com/api/v1/team/{home_id}/image" if home_id else None)},
+                  "away": {"id": away_id,
                              "name": away.get("name") or native.get("awayTeam"),
-                             "logo": away.get("logo")}},
+                              "logo": away.get("logo") or (f"https://img.sofascore.com/api/v1/team/{away_id}/image" if away_id else None)}},
         "league": {"id": unique.get("id") or tournament.get("id") or native.get("uniqueTournamentId"),
                    "name": unique.get("name") or tournament.get("name") or native.get("tournament"),
                    "season": season.get("year") or native.get("seasonYear"),
@@ -264,12 +266,12 @@ class SofaScore:
         if endpoint == "fixtures/lineups":
             try:
                 payload = self._direct(f"event/{params.get('fixture')}/lineups", ttl, force)
-                return self._lineups(payload)
+                return self._attach_lineup_teams(self._lineups(payload), params.get("fixture"), force)
             except FootballAPIError:
                 rows = self._actor({"mode": "event_detail", "eventIds": [str(params.get("fixture"))],
                                     "includeLineups": True, "includeIncidents": True, "maxItems": 3})
                 detail = next((r.get("event") or r for r in rows), {})
-                return self._lineups(detail.get("lineups") or {})
+                return self._attach_lineup_teams(self._lineups(detail.get("lineups") or {}), params.get("fixture"), force)
         if endpoint == "fixtures/events":
             try:
                 payload = self._direct(f"event/{params.get('fixture')}/incidents", ttl, force)
@@ -285,6 +287,52 @@ class SofaScore:
                      "team": {"name": i.get("teamName") or i.get("teamSide") or ""}} for i in incidents]
         if endpoint == "fixtures/players":
             return self.get("fixtures/lineups", params, ttl=ttl, force=force)
+        if endpoint == "predictions":
+            fixture_id = params.get("fixture")
+            try:
+                payload = self._direct(f"event/{fixture_id}/votes", ttl, force)
+            except FootballAPIError:
+                rows = self._actor({"mode": "event_detail", "eventIds": [str(fixture_id)],
+                                    "includeVotes": True, "maxItems": 3})
+                payload = next((r.get("event") or r for r in rows
+                                if str(r.get("id")) == str(fixture_id)), {})
+            votes = payload.get("vote") or payload.get("votes") or {}
+            if not votes and self.apify_enabled:
+                rows = self._actor({"mode": "event_detail", "eventIds": [str(fixture_id)],
+                                    "includeVotes": True, "maxItems": 3})
+                payload = next((r.get("event") or r for r in rows
+                                if str(r.get("id")) == str(fixture_id)), {})
+                votes = payload.get("vote") or payload.get("votes") or {}
+            raw_counts = [votes.get("vote1"), votes.get("voteX"), votes.get("vote2")]
+            raw_percentages = [votes.get("vote1Percentage"), votes.get("voteXPercentage"), votes.get("vote2Percentage")]
+            try:
+                percentages = [float(value) for value in raw_percentages]
+            except (TypeError, ValueError):
+                try:
+                    counts = [float(value or 0) for value in raw_counts]
+                except (TypeError, ValueError):
+                    counts = [0.0, 0.0, 0.0]
+                total = sum(counts)
+                percentages = [value * 100 / total for value in counts] if total else []
+            if not percentages:
+                return []
+            names = ("победа хозяев", "ничья", "победа гостей")
+            winner = names[max(range(3), key=lambda i: percentages[i])]
+            pct_text = " • ".join(f"{label}: {value:.0f}%" for label, value in zip(("1", "X", "2"), percentages))
+            return [{"predictions": {"advice": f"Опрос сообщества SofaScore: {winner}", "percent": pct_text}}]
+        if endpoint == "injuries":
+            lineups = self.get("fixtures/lineups", {"fixture": params.get("fixture")}, ttl=ttl, force=force)
+            result = []
+            for entry in lineups:
+                team = entry.get("team") or {}
+                for missing in entry.get("missingPlayers") or []:
+                    player = missing.get("player") or {}
+                    reason = (missing.get("description") or missing.get("reasonDescription")
+                              or missing.get("reason") or missing.get("type") or "Причина не указана")
+                    result.append({"team": team, "player": {"id": player.get("id"),
+                                   "name": player.get("name"), "reason": str(reason),
+                                   "type": missing.get("type")}})
+            return result
         if endpoint == "standings":
             tournament = params.get("league")
             try:
@@ -341,10 +389,34 @@ class SofaScore:
                 people.append(player_row)
             start = [p for p, item in zip(people, entry.get("players") or []) if not item.get("substitute") and (item.get("position") or "") != "substitute"]
             bench = [p for p, item in zip(people, entry.get("players") or []) if item.get("substitute") or (item.get("position") or "") == "substitute"]
+            missing_players = []
+            for missing in entry.get("missingPlayers") or entry.get("missing_players") or []:
+                player = missing.get("player") or {}
+                missing_players.append({
+                    "player": {"id": player.get("id"), "name": player.get("name")},
+                    "description": missing.get("description") or missing.get("reasonDescription"),
+                    "reason": missing.get("reason"),
+                    "type": missing.get("type") or missing.get("status"),
+                })
             result.append({"team": {"id": team.get("id"), "name": team.get("name"), "logo": team.get("logo")},
                            "formation": entry.get("formation"), "startXI": start,
-                           "substitutes": bench, "players": people})
+                           "substitutes": bench, "players": people, "missingPlayers": missing_players})
         return result
+
+    def _attach_lineup_teams(self, rows, fixture_id, force=False):
+        if not rows or all((row.get("team") or {}).get("id") for row in rows):
+            return rows
+        try:
+            teams = (self.fixture(fixture_id, force=force).get("teams") or {})
+        except (FootballAPIError, TypeError, ValueError):
+            return rows
+        for side, row in zip(("home", "away"), rows):
+            current = row.setdefault("team", {})
+            source = teams.get(side) or {}
+            for key in ("id", "name", "logo"):
+                if not current.get(key) and source.get(key):
+                    current[key] = source[key]
+        return rows
 
     def fixture(self, fixture_id, force=False):
         try:
@@ -362,7 +434,14 @@ class SofaScore:
         if not team_id:
             return None
         target = ASSETS / "teams" / f"sofascore_{int(team_id)}.png"
-        return self.download_image(f"{BASE}/team/{int(team_id)}/image", target)
+        candidates = [url, f"https://img.sofascore.com/api/v1/team/{int(team_id)}/image",
+                      f"https://api.sofascore.com/api/v1/team/{int(team_id)}/image",
+                      f"{BASE}/team/{int(team_id)}/image"]
+        for image_url in dict.fromkeys(candidate for candidate in candidates if candidate):
+            image = self.download_image(image_url, target)
+            if image:
+                return image
+        return None
 
     def player_photo(self, player_id):
         if not player_id:
@@ -378,7 +457,12 @@ class SofaScore:
                 return cached
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+            response = requests.get(url, headers={
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+                "Referer": "https://www.sofascore.com/",
+                "Origin": "https://www.sofascore.com",
+            }, timeout=20)
             response.raise_for_status()
             if "image" not in response.headers.get("content-type", "").lower() or len(response.content) < 128:
                 return None
