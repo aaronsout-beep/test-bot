@@ -42,6 +42,7 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
           FOOTBALL_DATA_PROVIDER: ${{ vars.FOOTBALL_DATA_PROVIDER || 'sofascore' }}
+          FOOTBALL_PLAYER_TAG: ${{ vars.FOOTBALL_PLAYER_TAG }}
           SOFASCORE_PLAYER_ID: ${{ vars.SOFASCORE_PLAYER_ID }}
           SOFASCORE_TEAM_ID: ${{ vars.SOFASCORE_TEAM_ID }}
           SOFASCORE_APIFY_FALLBACK_ENABLED: ${{ vars.SOFASCORE_APIFY_FALLBACK_ENABLED || '1' }}
