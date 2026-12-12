@@ -92,6 +92,14 @@ def render_card(template_name, variables, *, images=None, activity=None, output_
     for key, value in variables.items():
         value_text = str(value or "—")
         placeholder = "{{" + key + "}}"
+        if key == "ПАРА_КОМАНД":
+            fitted_size = max(24, min(42, round(42 * 31 / max(len(value_text), 31))))
+            svg = re.sub(
+                r'(font-size=")42(" font-weight="800">)' + re.escape(placeholder),
+                rf'\g<1>{fitted_size}\g<2>{placeholder}',
+                svg,
+                count=1,
+            )
         if "\n" in value_text:
             pattern = re.compile(r"(<text\b[^>]*>)" + re.escape(placeholder) + r"(</text>)")
             match = pattern.search(svg)
@@ -99,7 +107,7 @@ def render_card(template_name, variables, *, images=None, activity=None, output_
                 opening = match.group(1)
                 x_match = re.search(r'\bx="([^"]+)"', opening)
                 x = x_match.group(1) if x_match else "92"
-                line_gap = 22 if key in {"ПОСЛЕДНИЕ_3_МАТЧА", "АВТОРЫ_ГОЛОВ_И_АССИСТЫ", "ЖЁЛТЫЕ_И_КРАСНЫЕ"} else 30
+                line_gap = 20 if key in {"ПОСЛЕДНИЕ_3_МАТЧА", "ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ"} else 22 if key in {"АВТОРЫ_ГОЛОВ_И_АССИСТЫ", "ЖЁЛТЫЕ_И_КРАСНЫЕ"} else 30
                 spans = "".join(
                     f'<tspan x="{x}" dy="{0 if i == 0 else line_gap}">{html.escape(line, quote=True)}</tspan>'
                     for i, line in enumerate(value_text.splitlines())
