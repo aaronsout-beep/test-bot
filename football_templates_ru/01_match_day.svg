@@ -1,22 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1350" viewBox="0 0 1080 1350">
 <defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0B1A2C"/><stop offset="1" stop-color="#050B14"/></linearGradient></defs>
 <rect width="1080" height="1350" fill="url(#bg)"/><circle cx="980" cy="90" r="300" fill="#152943" opacity=".22"/>
-<rect x="64" y="58" width="7" height="76" rx="3" fill="#D8B45A"/>
-<text x="94" y="100" fill="#F4F6F8" font-family="Arial" font-size="25" font-weight="700" letter-spacing="3">ФУТБОЛ • МАТЧ-ЦЕНТР</text>
-<text x="94" y="178" fill="#F4F6F8" font-family="Arial" font-size="58" font-weight="800">ДЕНЬ МАТЧА</text>
-<text x="94" y="224" fill="#D8B45A" font-family="Arial" font-size="25" font-weight="700">{{ТУРНИР}} • {{НОМЕР_ТУРА}}</text>
-<rect x="64" y="270" width="952" height="260" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
-<text x="540" y="360" text-anchor="middle" fill="#D8B45A" font-family="Arial" font-size="36" font-weight="800">{{ПАРА_КОМАНД}}</text>
-<text x="92" y="425" fill="#F4F6F8" font-family="Arial" font-size="25" font-weight="600">{{ДАТА}} • {{ВРЕМЯ_МСК}}</text>
-<text x="92" y="475" fill="#9EADBD" font-family="Arial" font-size="19">СТАРТОВЫЕ СОСТАВЫ ОБЪЯВЯТ ПЕРЕД МАТЧЕМ</text>
-<rect x="64" y="560" width="450" height="342" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
-<text x="92" y="608" fill="#D8B45A" font-family="Arial" font-size="21" font-weight="700">ПРОГНОЗ SOFASCORE</text>
-<text x="92" y="660" fill="#F4F6F8" font-family="Arial" font-size="23" font-weight="600">{{ПРОГНОЗ}}</text>
-<text x="92" y="810" fill="#9EADBD" font-family="Arial" font-size="19">{{ВЕРОЯТНОСТИ_ИСХОДА}}</text>
-<rect x="534" y="560" width="482" height="342" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
-<text x="562" y="608" fill="#D8B45A" font-family="Arial" font-size="21" font-weight="700">ПОСЛЕДНИЕ МАТЧИ</text>
-<text x="562" y="650" fill="#F4F6F8" font-family="Arial" font-size="22" font-weight="600">{{ПОСЛЕДНИЕ_3_МАТЧА}}</text>
-<rect x="64" y="930" width="952" height="264" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
-<text x="92" y="978" fill="#D8B45A" font-family="Arial" font-size="21" font-weight="700">ТРАВМЫ И ДИСКВАЛИФИКАЦИИ</text>
-<text x="92" y="1024" fill="#F4F6F8" font-family="Arial" font-size="24" font-weight="600">{{ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ}}</text>
+<text x="64" y="86" fill="#F4F6F8" font-family="Arial" font-size="58" font-weight="800">ДЕНЬ МАТЧА</text>
+<text x="66" y="132" fill="#D8B45A" font-family="Arial" font-size="27" font-weight="700">{{ТУРНИР}} • {{НОМЕР_ТУРА}}</text>
+<rect x="64" y="164" width="952" height="312" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
+<text x="540" y="270" text-anchor="middle" data-pair-line="true" fill="#D8B45A" font-family="Arial" font-size="72" font-weight="800">{{ПАРА_КОМАНД}}</text>
+<text x="330" y="326" data-pair-label="home" text-anchor="middle" fill="#D8B45A" font-family="Arial" font-size="48" font-weight="600">(дома)</text>
+<text x="750" y="326" data-pair-label="away" text-anchor="middle" fill="#D8B45A" font-family="Arial" font-size="48" font-weight="600">(в гостях)</text>
+<text x="540" y="421" text-anchor="middle" fill="#F4F6F8" font-family="Arial" font-size="50" font-weight="700">{{ДАТА}} • {{ВРЕМЯ_МСК}}</text>
+<rect x="64" y="500" width="952" height="340" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
+<text x="540" y="670" text-anchor="middle" data-center-y="670" data-center-height="300" fill="#F4F6F8" font-family="Arial" font-size="42" font-weight="600">{{ПРЕДЫДУЩИЕ_МАТЧИ}}</text>
+<rect x="64" y="860" width="952" height="420" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
+<text x="540" y="1070" text-anchor="middle" data-center-y="1070" data-center-height="380" fill="#F4F6F8" font-family="Arial" font-size="42" font-weight="600">{{ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ}}</text>
 </svg>
