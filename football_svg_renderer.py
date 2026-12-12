@@ -92,10 +92,10 @@ def render_card(template_name, variables, *, images=None, activity=None, output_
     for key, value in variables.items():
         value_text = str(value or "—")
         placeholder = "{{" + key + "}}"
-        if key == "ПАРА_КОМАНД":
-            fitted_size = max(24, min(42, round(42 * 31 / max(len(value_text), 31))))
+        if key in {"ПАРА_КОМАНД", "ПАРА_СЧЁТ"}:
+            fitted_size = max(22, min(36, round(36 * 30 / max(len(value_text), 30))))
             svg = re.sub(
-                r'(font-size=")42(" font-weight="800">)' + re.escape(placeholder),
+                r'(font-size=")36(" font-weight="800">)' + re.escape(placeholder),
                 rf'\g<1>{fitted_size}\g<2>{placeholder}',
                 svg,
                 count=1,
@@ -107,7 +107,7 @@ def render_card(template_name, variables, *, images=None, activity=None, output_
                 opening = match.group(1)
                 x_match = re.search(r'\bx="([^"]+)"', opening)
                 x = x_match.group(1) if x_match else "92"
-                line_gap = 20 if key in {"ПОСЛЕДНИЕ_3_МАТЧА", "ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ"} else 22 if key in {"АВТОРЫ_ГОЛОВ_И_АССИСТЫ", "ЖЁЛТЫЕ_И_КРАСНЫЕ"} else 30
+                line_gap = 26 if key == "ПОСЛЕДНИЕ_3_МАТЧА" else 25 if key == "ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ" else 22 if key in {"АВТОРЫ_ГОЛОВ_И_АССИСТЫ", "ЖЁЛТЫЕ_И_КРАСНЫЕ"} else 30
                 spans = "".join(
                     f'<tspan x="{x}" dy="{0 if i == 0 else line_gap}">{html.escape(line, quote=True)}</tspan>'
                     for i, line in enumerate(value_text.splitlines())
@@ -116,14 +116,20 @@ def render_card(template_name, variables, *, images=None, activity=None, output_
                 continue
         svg = svg.replace(placeholder, html.escape(value_text, quote=True))
     svg = re.sub(r"{{[^}]+}}", "—", svg)
-    if images.get("home_logo"):
-        svg = svg.replace("</svg>", _image_tag(images["home_logo"], 875, 345, 96, 96, 48) + "</svg>")
-    if images.get("away_logo"):
-        svg = svg.replace("</svg>", _image_tag(images["away_logo"], 875, 465, 96, 96, 48) + "</svg>")
+    if template_name in {"01_match_day.svg", "03_full_time.svg"}:
+        if images.get("home_logo"):
+            svg = svg.replace("</svg>", _image_tag(images["home_logo"], 100, 316, 64, 64, 32) + "</svg>")
+        if images.get("away_logo"):
+            svg = svg.replace("</svg>", _image_tag(images["away_logo"], 916, 316, 64, 64, 32) + "</svg>")
+    else:
+        if images.get("home_logo"):
+            svg = svg.replace("</svg>", _image_tag(images["home_logo"], 875, 345, 64, 64, 32) + "</svg>")
+        if images.get("away_logo"):
+            svg = svg.replace("</svg>", _image_tag(images["away_logo"], 875, 465, 64, 64, 32) + "</svg>")
     if images.get("player"):
         svg = svg.replace("</svg>", _image_tag(images["player"], 800, 294, 160, 160, 80) + "</svg>")
     if images.get("lineup_home"):
-        svg = svg.replace("</svg>", _image_tag(images["lineup_home"], 855, 425, 120, 120, 60) + "</svg>")
+        svg = svg.replace("</svg>", _image_tag(images["lineup_home"], 895, 435, 80, 80, 40) + "</svg>")
     if activity is not None:
         svg = svg.replace("</svg>", _activity_chart(activity) + "</svg>")
     if re.search(r"{{[^}]+}}", svg):
