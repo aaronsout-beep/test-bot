@@ -171,7 +171,14 @@ class SofaScore:
     def _actor_events(self, mode, **kwargs):
         rows = self._actor({"mode": mode, "sport": "football", "maxPages": 1,
                             "maxItems": 10, "requestDelaySecs": 1, **kwargs})
-        return [_event(row) for row in rows if isinstance(row, dict) and row.get("kind") in {"event", "event_detail"}]
+        kinds = {}
+        for row in rows:
+            kind = str(row.get("kind") or "<missing>") if isinstance(row, dict) else "<non-object>"
+            kinds[kind] = kinds.get(kind, 0) + 1
+        parsed = [_event(row) for row in rows
+                  if isinstance(row, dict) and row.get("kind") in {"event", "event_detail"}]
+        print(f"SofaScore Actor mode={mode}: rows={len(rows)}, kinds={kinds}, parsed_events={len(parsed)}")
+        return parsed
 
     def get(self, endpoint, params=None, ttl=None, force=False):
         params = params or {}
