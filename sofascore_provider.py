@@ -15,6 +15,7 @@ from urllib.parse import urlencode
 import requests
 
 from api_football_provider import ASSETS, FootballAPIError, write_state
+from football_localization import ru_injury, ru_name
 
 BASE = "https://www.sofascore.com/api/v1"
 ACTOR = "rl1987/sofascore-api-scraper"
@@ -59,15 +60,16 @@ def _event(raw):
         "fixture": {"id": native.get("id"), "date": date,
                     "status": {"short": status_short, "long": status.get("description") or native.get("statusDescription") or ""}},
          "teams": {"home": {"id": home_id,
-                             "name": home.get("name") or native.get("homeTeam"),
+                             "name": ru_name(home, "team") or ru_name(native.get("homeTeam"), "team"),
                               "logo": home.get("logo") or (f"https://img.sofascore.com/api/v1/team/{home_id}/image" if home_id else None)},
                   "away": {"id": away_id,
-                             "name": away.get("name") or native.get("awayTeam"),
+                             "name": ru_name(away, "team") or ru_name(native.get("awayTeam"), "team"),
                               "logo": away.get("logo") or (f"https://img.sofascore.com/api/v1/team/{away_id}/image" if away_id else None)}},
         "league": {"id": unique.get("id") or tournament.get("id") or native.get("uniqueTournamentId"),
-                   "name": unique.get("name") or tournament.get("name") or native.get("tournament"),
+                   "name": ru_name(unique or tournament or native.get("tournament"), "competition"),
+                    "season_id": season.get("id") or native.get("seasonId"),
                    "season": season.get("year") or native.get("seasonYear"),
-                   "round": (native.get("roundInfo") or {}).get("name") or native.get("round")},
+                   "round": ru_name((native.get("roundInfo") or {}).get("name") or native.get("round"), "competition")},
         "venue": native.get("venue") or {},
         "goals": {"home": (native.get("homeScore") or {}).get("current") if isinstance(native.get("homeScore"), dict) else native.get("homeScore"),
                   "away": (native.get("awayScore") or {}).get("current") if isinstance(native.get("awayScore"), dict) else native.get("awayScore")},
@@ -81,7 +83,9 @@ class SofaScore:
         self.state.setdefault("api_cache", {})
         self.state.setdefault("api_usage", {"date": "", "count": 0})
         self.session = requests.Session()
-        self.session.headers.update({"User-Agent": "Mozilla/5.0 (compatible; BotFleetControl/1.0)", "Accept": "application/json"})
+        self.session.headers.update({"User-Agent": "Mozilla/5.0 (compatible; BotFleetControl/1.0)", "Accept": "application/json",
+                                    "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8", "X-Language": "ru",
+                                    "Referer": "https://www.sofascore.com/ru/"})
         self.apify_pool_url = (os.environ.get("APIFY_POOL_URL") or "").strip().rstrip("/")
         self.apify_pool_secret = (os.environ.get("APIFY_POOL_SECRET") or "").strip()
         self.apify_token = (os.environ.get("APIFY_TOKEN") or "").strip()
@@ -224,7 +228,7 @@ class SofaScore:
                 team_id = team_id or manual_team_id
                 if not team_id:
                     raise FootballAPIError("Не удалось определить текущий клуб по профилю игрока SofaScore. Проверьте SOFASCORE_PLAYER_ID или задайте необязательный SOFASCORE_TEAM_ID как ручной override.")
-                return [{"player": {"id": player.get("id") or pid, "name": player.get("name") or player.get("shortName")},
+                return [{"player": {"id": player.get("id") or pid, "name": ru_name(player, "player") or ru_name(player.get("shortName"), "player")},
                          "statistics": [{"team": {"id": team_id, "name": team_name},
                                          "league": {"season": datetime.now().year}}]}]
             query = params.get("search") or os.environ.get("FOOTBALL_PLAYER_TAG", "").strip()
@@ -261,7 +265,7 @@ class SofaScore:
                     native = row.get("_native") or {}
                     row.setdefault("teams", {})
                     if not row["teams"].get("home"):
-                        row["teams"]["home"] = {"id": native.get("homeTeamId"), "name": native.get("homeTeam")}
+                        row["teams"]["home"] = {"id": native.get("homeTeamId"), "name": ru_name(native.get("homeTeam"), "team")}
             return rows
         if endpoint == "fixtures/lineups":
             try:
@@ -283,8 +287,9 @@ class SofaScore:
                 incidents = detail.get("incidents") or []
             return [{"type": "goal" if str(i.get("incidentType") or i.get("type") or "").lower() in {"goal", "penalty"} else "card" if "card" in str(i.get("incidentType") or i.get("type") or "").lower() else str(i.get("incidentType") or i.get("type") or ""),
                      "detail": i.get("incidentClass") or i.get("incidentType") or "", "time": {"elapsed": i.get("time")},
-                     "player": i.get("player") or {}, "assist": i.get("assist1") or i.get("assist") or {},
-                     "team": {"name": i.get("teamName") or i.get("teamSide") or ""}} for i in incidents]
+                     "player": {**(i.get("player") or {}), "name": ru_name(i.get("player") or {}, "player")},
+                      "assist": {**(i.get("assist1") or i.get("assist") or {}), "name": ru_name(i.get("assist1") or i.get("assist") or {}, "player")},
+                     "team": {"name": ru_name(i.get("teamName") or i.get("teamSide") or "", "team")}} for i in incidents]
         if endpoint == "fixtures/players":
             return self.get("fixtures/lineups", params, ttl=ttl, force=force)
         if endpoint == "predictions":
@@ -329,38 +334,63 @@ class SofaScore:
                     player = missing.get("player") or {}
                     reason = (missing.get("description") or missing.get("reasonDescription")
                               or missing.get("reason") or missing.get("type") or "Причина не указана")
+                    reason = ru_injury(reason)
                     result.append({"team": team, "player": {"id": player.get("id"),
-                                   "name": player.get("name"), "reason": str(reason),
+                                   "name": ru_name(player, "player"), "reason": str(reason),
                                    "type": missing.get("type")}})
             return result
         if endpoint == "standings":
             tournament = params.get("league")
-            try:
-                seasons = self._direct(f"unique-tournament/{tournament}/seasons", ttl, force).get("seasons", [])
-            except FootballAPIError:
-                seasons = []
-            season = next((s for s in seasons if str(s.get("year")) == str(params.get("season"))), seasons[0] if seasons else {})
-            if not season.get("id") and not self.apify_enabled:
-                return []
-            try:
-                if not season.get("id"):
-                    raise FootballAPIError("SofaScore season lookup failed")
-                table = self._direct(f"unique-tournament/{tournament}/season/{season['id']}/standings/total", ttl, force)
-                standings = table.get("standings", [])
-                table_rows = standings[0].get("rows") or [] if standings else []
-            except FootballAPIError:
-                actor_rows = self._actor({"mode": "standings", "uniqueTournamentId": int(tournament),
-                                          **({"seasonId": season["id"]} if season.get("id") else {}),
-                                          "standingsType": "total", "maxItems": 40})
-                table_rows = [{"position": r.get("position"), "points": r.get("points"), "matches": r.get("matches"),
-                               "wins": r.get("wins"), "draws": r.get("draws"), "losses": r.get("losses"),
-                               "scoresFor": r.get("scoresFor", 0), "scoresAgainst": r.get("scoresAgainst", 0),
-                               "team": {"id": r.get("teamId"), "name": r.get("teamName")}}
-                              for r in actor_rows if r.get("kind") == "standings_row"]
-            return [{"league": {"standings": [[{"rank": r.get("position"), "team": {"id": (r.get('team') or {}).get("id"), "name": (r.get('team') or {}).get("name")}, "points": r.get("points"), "all": {"played": r.get("matches"), "win": r.get("wins"), "draw": r.get("draws"), "lose": r.get("losses")}, "goalsDiff": (r.get("scoresFor") or 0) - (r.get("scoresAgainst") or 0)} for r in table_rows] ]}}] if table_rows else []
-        # SofaScore does not expose the API-Football equivalents needed for
-        # these optional enrichments. They remain empty and cards render the
-        # available match data without inventing predictions or injuries.
+            season_id = params.get("seasonId")
+            season_rows = []
+            if not season_id:
+                try:
+                    season_rows = self._direct(f"unique-tournament/{tournament}/seasons", ttl, force).get("seasons", [])
+                except FootballAPIError as exc:
+                    print(f"SofaScore seasons lookup failed for tournament={tournament}: {exc}")
+                target = str(params.get("season") or "").strip().casefold()
+                def compact(value):
+                    return "".join(char for char in str(value or "").casefold() if char.isalnum())
+                season = next((item for item in season_rows
+                               if str(item.get("year") or "").strip().casefold() == target), None)
+                if season is None and target:
+                    season = next((item for item in season_rows
+                                   if compact(target) in compact(item.get("year"))
+                                   or compact(item.get("year")) in compact(target)), None)
+                season = season or (season_rows[0] if season_rows else {})
+                season_id = season.get("id")
+            table_rows = []
+            if season_id:
+                try:
+                    table = self._direct(f"unique-tournament/{tournament}/season/{season_id}/standings/total", ttl, force)
+                    standings = table.get("standings") or []
+                    table_rows = (standings[0].get("rows") or []) if standings and isinstance(standings[0], dict) else []
+                except FootballAPIError as exc:
+                    print(f"SofaScore standings request failed for tournament={tournament}, season={season_id}: {exc}")
+            if not table_rows and self.apify_enabled and self._apify_configured():
+                try:
+                    actor_rows = self._actor({"mode": "standings", "uniqueTournamentId": int(tournament),
+                                              **({"seasonId": int(season_id)} if season_id else {}),
+                                              "standingsType": "total", "maxItems": 40})
+                    table_rows = [{"position": row.get("position"), "points": row.get("points"),
+                                   "matches": row.get("matches"), "wins": row.get("wins"),
+                                   "draws": row.get("draws"), "losses": row.get("losses"),
+                                   "scoresFor": row.get("scoresFor", 0), "scoresAgainst": row.get("scoresAgainst", 0),
+                                   "team": {"id": row.get("teamId"), "name": row.get("teamName")}}
+                                  for row in actor_rows if row.get("kind") == "standings_row"]
+                except (FootballAPIError, TypeError, ValueError) as exc:
+                    print(f"SofaScore standings Actor fallback failed for tournament={tournament}, season={season_id}: {exc}")
+            print(f"SofaScore standings lookup: tournament={tournament}, season={params.get('season')}, season_id={season_id}, rows={len(table_rows)}")
+            normalized = [{"rank": row.get("position"),
+                           "team": {"id": (row.get("team") or {}).get("id"),
+                                    "name": ru_name(row.get("team") or {}, "team")},
+                           "points": row.get("points"),
+                           "all": {"played": row.get("matches"), "win": row.get("wins"),
+                                   "draw": row.get("draws"), "lose": row.get("losses")},
+                           "goalsDiff": (row.get("scoresFor") or 0) - (row.get("scoresAgainst") or 0)}
+                          for row in table_rows]
+            return [{"league": {"standings": [normalized]}}] if normalized else []
+        # No SofaScore adapter is registered for this API-shaped endpoint.
         return []
 
     @staticmethod
@@ -375,7 +405,7 @@ class SofaScore:
                 raw_stats = item.get("statistics") or {}
                 if isinstance(raw_stats, list):
                     raw_stats = raw_stats[0] if raw_stats else {}
-                player_row = {"player": {"id": player.get("id"), "name": player.get("name"),
+                player_row = {"player": {"id": player.get("id"), "name": ru_name(player, "player"),
                                           "number": item.get("shirtNumber") or player.get("jerseyNumber")},
                               "statistics": [{
                                   "games": {"rating": raw_stats.get("rating"), "minutes": raw_stats.get("minutesPlayed") or raw_stats.get("minutes")},
@@ -393,12 +423,12 @@ class SofaScore:
             for missing in entry.get("missingPlayers") or entry.get("missing_players") or []:
                 player = missing.get("player") or {}
                 missing_players.append({
-                    "player": {"id": player.get("id"), "name": player.get("name")},
-                    "description": missing.get("description") or missing.get("reasonDescription"),
-                    "reason": missing.get("reason"),
+                    "player": {"id": player.get("id"), "name": ru_name(player, "player")},
+                    "description": ru_injury(missing.get("description") or missing.get("reasonDescription")),
+                    "reason": ru_injury(missing.get("reason")) if missing.get("reason") else "",
                     "type": missing.get("type") or missing.get("status"),
                 })
-            result.append({"team": {"id": team.get("id"), "name": team.get("name"), "logo": team.get("logo")},
+            result.append({"team": {"id": team.get("id"), "name": ru_name(team, "team"), "logo": team.get("logo")},
                            "formation": entry.get("formation"), "startXI": start,
                            "substitutes": bench, "players": people, "missingPlayers": missing_players})
         return result
