@@ -41,6 +41,9 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+          SIGNATURE_HASHTAG: ${{ secrets.SIGNATURE_HASHTAG }}
+          SIGNATURE_URL: ${{ secrets.SIGNATURE_URL }}
+          SIGNATURE_URL_TEXT: ${{ secrets.SIGNATURE_URL_TEXT }}
           FOOTBALL_DATA_PROVIDER: ${{ vars.FOOTBALL_DATA_PROVIDER || 'sofascore' }}
           FOOTBALL_PLAYER_TAG: ${{ vars.FOOTBALL_PLAYER_TAG }}
           SOFASCORE_PLAYER_ID: ${{ vars.SOFASCORE_PLAYER_ID }}
