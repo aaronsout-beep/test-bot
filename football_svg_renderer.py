@@ -59,6 +59,52 @@ def _activity_chart(metrics):
     return "".join(pieces)
 
 
+def _heatmap_visual(points):
+    if isinstance(points, dict):
+        points = points.get("heatmap") or []
+    if not isinstance(points, (list, tuple)) or not points:
+        return ""
+    # SofaScore heatmap coordinates run from 0 to 100 on both pitch axes.
+    bins = {}
+    for point in points:
+        try:
+            x = max(0.0, min(100.0, float(point.get("x"))))
+            y = max(0.0, min(100.0, float(point.get("y"))))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        key = (round(x / 4) * 4, round(y / 4) * 4)
+        bins[key] = bins.get(key, 0) + 1
+    if not bins:
+        return ""
+    max_count = max(bins.values()) or 1
+    x0, y0, width, height = 100.0, 555.0, 880.0, 600.0
+    pieces = [
+        '<defs><radialGradient id="touchHeat"><stop offset="0" stop-color="#f21b12" stop-opacity=".95"/>'
+        '<stop offset=".30" stop-color="#ff4c11" stop-opacity=".85"/>'
+        '<stop offset=".62" stop-color="#ffe51b" stop-opacity=".58"/>'
+        '<stop offset="1" stop-color="#ffe51b" stop-opacity="0"/></radialGradient></defs>',
+        f'<rect x="{x0}" y="{y0}" width="{width}" height="{height}" rx="16" fill="#c7edbf"/>',
+        f'<g stroke="#FFFFFF" stroke-width="3" fill="none" opacity=".92">'
+        f'<rect x="{x0+12}" y="{y0+12}" width="{width-24}" height="{height-24}"/>'
+        f'<line x1="{x0+width/2}" y1="{y0+12}" x2="{x0+width/2}" y2="{y0+height-12}"/>'
+        f'<circle cx="{x0+width/2}" cy="{y0+height/2}" r="62"/>'
+        f'<rect x="{x0+12}" y="{y0+height*.28}" width="{width*.18}" height="{height*.44}"/>'
+        f'<rect x="{x0+width*.82-12}" y="{y0+height*.28}" width="{width*.18}" height="{height*.44}"/>'
+        f'<rect x="{x0+12}" y="{y0+height*.40}" width="{width*.07}" height="{height*.20}"/>'
+        f'<rect x="{x0+width*.93-12}" y="{y0+height*.40}" width="{width*.07}" height="{height*.20}"/>'
+        f'</g>',
+        '<g>'
+    ]
+    for (x, y), count in bins.items():
+        px = x0 + 18 + (width - 36) * x / 100
+        py = y0 + 18 + (height - 36) * y / 100
+        radius = min(74, 34 + count * 2.2)
+        opacity = min(.92, .42 + .5 * count / max_count)
+        pieces.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="{radius:.1f}" fill="url(#touchHeat)" opacity="{opacity:.2f}"/>')
+    pieces.append('</g>')
+    return "".join(pieces)
+
+
 def _lineup_pitch(lineup):
     lineup = lineup or {}
     players = lineup.get("players") or []
@@ -130,7 +176,7 @@ def _placeholder(kind):
         )
     return target
 
-def render_card(template_name, variables, *, images=None, activity=None, lineup=None, output_name=None):
+def render_card(template_name, variables, *, images=None, activity=None, lineup=None, heatmap=None, output_name=None):
     images = images or {}
     relevant_images = {
         "01_match_day.svg": (("team", "home_logo"), ("team", "away_logo")),
@@ -177,6 +223,14 @@ def render_card(template_name, variables, *, images=None, activity=None, lineup=
             fitted_size = max(22, min(36, round(36 * 30 / max(len(value_text), 30))))
             svg = re.sub(
                 r'(font-size=")36(" font-weight="800">)' + re.escape(placeholder),
+                rf'\g<1>{fitted_size}\g<2>{placeholder}',
+                svg,
+                count=1,
+            )
+        elif key == "КОМАНДА":
+            fitted_size = max(23, min(34, round(34 * 30 / max(len(value_text), 30))))
+            svg = re.sub(
+                r'(font-size=")34(" font-weight="700">)' + re.escape(placeholder),
                 rf'\g<1>{fitted_size}\g<2>{placeholder}',
                 svg,
                 count=1,
@@ -231,7 +285,7 @@ def render_card(template_name, variables, *, images=None, activity=None, lineup=
                     line_gap = max(28, min(44, 255 // max(1, line_count - 1)))
                     injury_font_size = max(28, min(46, line_gap + 2))
                 else:
-                    line_gap = 46 if key in {"ПОСЛЕДНИЕ_МАТЧИ_ДОМА", "ПОСЛЕДНИЕ_МАТЧИ_ГОСТЕЙ"} else 22 if key in {"АВТОРЫ_ГОЛОВ_И_АССИСТЫ", "ЖЁЛТЫЕ_И_КРАСНЫЕ"} else 30
+                    line_gap = 46 if key in {"ПОСЛЕДНИЕ_МАТЧИ_ДОМА", "ПОСЛЕДНИЕ_МАТЧИ_ГОСТЕЙ"} else 38 if key == "ГОЛЫ" else 30
                 spans = "".join(
                     f'<tspan x="{x}" dy="{0 if i == 0 else 18 if key == "ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ" and not line else line_gap}"'
                     + (f' font-size="{injury_font_size + 2}" font-weight="800" fill="#D8B45A"'
@@ -259,7 +313,16 @@ def render_card(template_name, variables, *, images=None, activity=None, lineup=
             svg = svg.replace("</svg>", _image_tag(images["home_logo"], 875, 345, 64, 64, 32) + "</svg>")
         if images.get("away_logo"):
             svg = svg.replace("</svg>", _image_tag(images["away_logo"], 875, 465, 64, 64, 32) + "</svg>")
-    if images.get("player"):
+    if template_name == "04_player_performance.svg":
+        heatmap_svg = _heatmap_visual(heatmap)
+        if heatmap_svg:
+            svg = svg.replace("<!--PLAYER_HEATMAP-->", heatmap_svg)
+            svg = re.sub(r'<text[^>]*>Тепловая карта SofaScore пока недоступна</text>', "", svg)
+        else:
+            svg = svg.replace("<!--PLAYER_HEATMAP-->", "")
+        if images.get("player"):
+            svg = svg.replace("</svg>", _image_tag(images["player"], 866, 202, 132, 132, 66) + "</svg>")
+    elif images.get("player"):
         svg = svg.replace("</svg>", _image_tag(images["player"], 800, 294, 160, 160, 80) + "</svg>")
     if activity is not None:
         svg = svg.replace("</svg>", _activity_chart(activity) + "</svg>")
