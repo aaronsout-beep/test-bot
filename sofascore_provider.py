@@ -246,7 +246,7 @@ class SofaScore:
             except FootballAPIError:
                 rows = []
             if not rows and self.apify_enabled:
-                rows = self._actor_events("team", teamId=int(team_id), entityEventsSpan=span, includeNearEvents=True)
+                rows = self._actor_events("team", teamId=int(team_id), entityEventsSpan=span, includeEntityEvents=True, includeNearEvents=True)
                 for row in rows:
                     native = row.get("_native") or {}
                     row.setdefault("teams", {})
