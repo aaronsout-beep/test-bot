@@ -15,7 +15,7 @@ from urllib.parse import urlencode
 import requests
 
 from api_football_provider import ASSETS, FootballAPIError, write_state
-from football_localization import ru_injury, ru_name
+from glossary import ru_injury, ru_name
 
 BASE = "https://www.sofascore.com/api/v1"
 ACTOR = "rl1987/sofascore-api-scraper"
@@ -331,8 +331,8 @@ class SofaScore:
                 incidents = detail.get("incidents") or []
             return [{"type": "goal" if str(i.get("incidentType") or i.get("type") or "").lower() in {"goal", "penalty"} else "card" if "card" in str(i.get("incidentType") or i.get("type") or "").lower() else str(i.get("incidentType") or i.get("type") or ""),
                      "detail": i.get("incidentClass") or i.get("incidentType") or "", "time": {"elapsed": i.get("time")},
-                     "player": {**(i.get("player") or {}), "name": ru_name(i.get("player") or {}, "player")},
-                      "assist": {**(i.get("assist1") or i.get("assist") or {}), "name": ru_name(i.get("assist1") or i.get("assist") or {}, "player")},
+                     "player": {**(i.get("player") or {}), "sourceName": (i.get("player") or {}).get("name"), "name": ru_name(i.get("player") or {}, "player")},
+                      "assist": {**(i.get("assist1") or i.get("assist") or {}), "sourceName": (i.get("assist1") or i.get("assist") or {}).get("name"), "name": ru_name(i.get("assist1") or i.get("assist") or {}, "player")},
                      "team": {"name": ru_name(i.get("teamName") or i.get("teamSide") or "", "team")}} for i in incidents]
         if endpoint == "fixtures/players":
             return self.get("fixtures/lineups", params, ttl=ttl, force=force)
@@ -449,12 +449,14 @@ class SofaScore:
                 raw_stats = item.get("statistics") or {}
                 if isinstance(raw_stats, list):
                     raw_stats = raw_stats[0] if raw_stats else {}
-                player_row = {"player": {"id": player.get("id"), "name": ru_name(player, "player"),
+                player_row = {"player": {"id": player.get("id"), "sourceName": player.get("name"), "fieldTranslations": player.get("fieldTranslations"), "name": ru_name(player, "player"),
                                           "number": item.get("shirtNumber") or player.get("jerseyNumber")},
                               "statistics": [{
                                   "games": {"rating": raw_stats.get("rating"), "minutes": raw_stats.get("minutesPlayed") or raw_stats.get("minutes")},
                                   "goals": {"total": raw_stats.get("goals"), "assists": raw_stats.get("goalAssist") or raw_stats.get("assists")},
-                                  "passes": {"key": raw_stats.get("keyPasses")},
+                                  "passes": {"key": raw_stats.get("keyPasses"), "accurate": raw_stats.get("accuratePasses"), "total": raw_stats.get("totalPasses"), "accuracy": raw_stats.get("accuratePassesPercentage") or raw_stats.get("passAccuracy")},
+                                  "crosses": {"total": raw_stats.get("totalCrosses") or raw_stats.get("crosses"), "accurate": raw_stats.get("accurateCrosses")},
+                                  "distance": raw_stats.get("totalDistance") or raw_stats.get("totalDistanceCovered"),
                                   "shots": {"total": raw_stats.get("totalShots") or raw_stats.get("shots"), "on": raw_stats.get("shotsOnTarget"), "blocked": raw_stats.get("blockedShots")},
                                   "dribbles": {"success": raw_stats.get("successfulDribbles")},
                                   "tackles": {"won": raw_stats.get("tackles"), "interceptions": raw_stats.get("interceptions")},
@@ -467,7 +469,7 @@ class SofaScore:
             for missing in entry.get("missingPlayers") or entry.get("missing_players") or []:
                 player = missing.get("player") or {}
                 missing_players.append({
-                    "player": {"id": player.get("id"), "name": ru_name(player, "player")},
+                    "player": {"id": player.get("id"), "sourceName": player.get("name"), "fieldTranslations": player.get("fieldTranslations"), "name": ru_name(player, "player")},
                     "description": ru_injury(missing.get("description") or missing.get("reasonDescription")),
                     "reason": ru_injury(missing.get("reason")) if missing.get("reason") else "",
                     "type": missing.get("type") or missing.get("status"),
@@ -516,6 +518,19 @@ class SofaScore:
             if image:
                 return image
         return None
+
+    def player_heatmap(self, fixture_id, player_id):
+        if not fixture_id or not player_id:
+            return []
+        try:
+            payload = self._direct(
+                f"event/{int(fixture_id)}/player/{int(player_id)}/heatmap", ttl=3600
+            )
+        except (FootballAPIError, TypeError, ValueError):
+            return []
+        points = payload.get("heatmap") or []
+        return [point for point in points
+                if isinstance(point, dict) and point.get("x") is not None and point.get("y") is not None]
 
     def player_photo(self, player_id):
         if not player_id:
