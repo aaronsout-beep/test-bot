@@ -16,4 +16,4 @@
 <text x="92" y="1118" fill="#D8B45A" font-family="Arial" font-size="21" font-weight="700">ЗАПАСНЫЕ</text>
 <text x="92" y="1170" fill="#F4F6F8" font-family="Arial" font-size="23" font-weight="600">{{СПИСОК_ЗАПАСНЫХ}}</text>
 <text x="92" y="1250" fill="#9EADBD" font-family="Arial" font-size="19">СТАТУС СОСТАВА: {{СТАТУС}}</text>
-<text x="64" y="1290" fill="#9EADBD" font-family="Arial" font-size="17" letter-spacing="2">АВТОМАТИЧЕСКАЯ ПУБЛИКАЦИЯ • ДАННЫЕ МАТЧА</text></svg>
+</svg>
