@@ -192,13 +192,13 @@ def _last_results(api, team_id):
         if status in {"FT", "AET", "PEN"}:
             teams, goals = row.get("teams") or {}, row.get("goals") or {}
             done.append(f"{(teams.get('home') or {}).get('name','?')} {goals.get('home','-')}:{goals.get('away','-')} {(teams.get('away') or {}).get('name','?')}")
-    return "\n".join(done[-3:]) if done else "Нет доступных завершённых матчей"
+    return "\n".join(f"• {match}" for match in done[-3:]) if done else "• Нет доступных завершённых матчей"
 
 def _coverage(api, league_id, season):
     if not league_id or not season:
         return {}
     if isinstance(api, SofaScore):
-        return {"standings": True, "predictions": False, "injuries": False,
+        return {"standings": True, "predictions": True, "injuries": True,
                 "fixtures": {"lineups": True, "events": True, "statistics_players": True}}
     rows = api.get("leagues", {"id": league_id, "season": season}, ttl=86400)
     return (rows[0].get("league") or {}).get("coverage") or {} if rows else {}
@@ -232,7 +232,10 @@ def _predictions(api, fixture_id, league_id=None, season=None):
     pred = row.get("predictions") or {}
     comparison = row.get("comparison") or {}
     percentages = pred.get("percent") or {}
-    pct = " • ".join(f"{key}: {value}" for key, value in percentages.items() if value)
+    if isinstance(percentages, dict):
+        pct = " • ".join(f"{key}: {value}" for key, value in percentages.items() if value)
+    else:
+        pct = str(percentages or "")
     return _safe(pred.get("advice"), "Прогноз не предоставлен"), pct
 
 def _injuries_summary(api, fixture_id, home_id, away_id, league_id=None, season=None):
@@ -247,7 +250,7 @@ def _injuries_summary(api, fixture_id, home_id, away_id, league_id=None, season=
             continue
         reason = player.get("reason") or player.get("type") or "причина не указана"
         parts.append(f"{team.get('name','Команда')}: {player.get('name','Игрок')} — {reason}")
-    return " • ".join(parts) if parts else "Нет подтверждённых данных об отсутствующих"
+    return "\n".join(f"• {part}" for part in parts[:5]) if parts else "Нет отсутствующих, указанных SofaScore"
 
 def _lineup_lists(rows, team_id):
     team_row = next((r for r in rows if str((r.get("team") or {}).get("id")) == str(team_id)), None)
@@ -359,11 +362,11 @@ def _post_match(api, tracked, fixture, state):
         "ПОЛОЖЕНИЕ_ПОСЛЕ_МАТЧА": standings,
     }, images={"home_logo": get_team_logo(api, home.get("id"), home.get("logo")), "away_logo": get_team_logo(api, away.get("id"), away.get("logo"))}, output_name=f"ft_{fixture_id}.png")
     caption = (
-        f"<b>Матч завершился!</b>\n{_html(team_text)}\n"
-        f"Счёт: <b>{_html(score)}</b>\nГолы и передачи: {_html(goals_text)}\n"
-        f"Карточки: {_html(cards)}\n"
-         f"Лучший игрок по максимальному доступному рейтингу: {_html(best)}"
-        f"{(' — ' + _html(rating)) if rating else ''}\nПоложение: {_html(standings)}"
+        f"🏁 <b>Матч завершился!</b>\n\n⚔️ {_html(team_text)}\n"
+        f"🔢 Счёт: <b>{_html(score)}</b>\n⚽ Голы и передачи:\n{_html(goals_text)}\n"
+        f"🟨 Карточки:\n{_html(cards)}\n"
+        f"⭐ Лучший по доступному рейтингу: {_html(best)}"
+        f"{(' — ' + _html(rating)) if rating else ''}\n🏆 Положение: {_html(standings)}"
     )
     if not tracked.get("final_card_posted"):
         if not publish_photo(card, caption):
@@ -399,8 +402,8 @@ def _post_match(api, tracked, fixture, state):
         }, images={"player": photo}, activity=stat, output_name=f"player_{fixture_id}_{player_id}.png")
         stats_lines = "\n".join(f"• {_html(v)}" for v in metrics)
         pcaption = (
-            f"<b>{_html(name)} vs {_html(opponent or 'соперник')}</b>\n"
-            f"Оценка SofaScore: {_html(stat.get('rating') or '—')}\n"
+            f"📊 <b>{_html(name)} vs {_html(opponent or 'соперник')}</b>\n"
+            f"⭐ Оценка SofaScore: {_html(stat.get('rating') or '—')}\n\n"
             f"{stats_lines or 'Нет ненулевых показателей'}"
         )
         if not publish_photo(player_card, pcaption):
@@ -419,7 +422,10 @@ def _pre_match(api, tracked, fixture):
     prediction, percent = _predictions(api, fixture_id, league.get("id"), league.get("season"))
     home_results = _last_results(api, home.get("id"))
     away_results = _last_results(api, away.get("id"))
-    results = "\n".join(textwrap.wrap(f"{home.get('name','Хозяева')}: {home_results}", width=52, break_long_words=False)) + "\n" + "\n".join(textwrap.wrap(f"{away.get('name','Гости')}: {away_results}", width=52, break_long_words=False))
+    results = (
+        f"{home.get('name','Хозяева')}:\n{home_results}\n\n"
+        f"{away.get('name','Гости')}:\n{away_results}"
+    )
     injuries = _injuries_summary(api, fixture_id, home.get("id"), away.get("id"), league.get("id"), league.get("season"))
     standings = _standings(api, league.get("id"), league.get("season"), [home.get("id"), away.get("id")])
     logos = {
@@ -428,17 +434,20 @@ def _pre_match(api, tracked, fixture):
     }
     card = render_card("01_match_day.svg", {
         "ТУРНИР": _safe(league.get("name")), "НОМЕР_ТУРА": _safe(league.get("round"), "Этап не указан"),
-        "ХОЗЯЕВА": f"{_safe(home.get('name'))} (дома)", "ГОСТИ": f"{_safe(away.get('name'))} (в гостях)",
+        "ПАРА_КОМАНД": f"{_safe(home.get('name'))} (дома) — {_safe(away.get('name'))} (в гостях)",
         "ДАТА": msk_date(fx.get("date")), "ВРЕМЯ_МСК": msk_time(fx.get("date")),
         "ПРОГНОЗ": prediction, "ВЕРОЯТНОСТИ_ИСХОДА": percent,
         "ПОСЛЕДНИЕ_3_МАТЧА": results, "ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ": injuries,
         "ПОЛОЖЕНИЕ_КОМАНД": standings,
     }, images=logos, output_name=f"match_{fixture_id}.png")
+    round_name = league.get("round") or "этап не указан"
     caption = (
-        f"<b>День матча!</b>\n{_html(home.get('name'))} (дома) — "
-        f"{_html(away.get('name'))} (в гостях)\n"
-        f"{_html(league.get('name'))}, {_html(league.get('round') or 'этап не указан')}\n"
-        f"{_html(msk(fx.get('date')))}\nПрогноз: {_html(prediction)}"
+        f"‼️ <b>День матча!</b>\n\n"
+        f"⚔️ {_html(home.get('name'))} (дома) — {_html(away.get('name'))} (в гостях)\n"
+        f"🏁 {_html(league.get('name'))}, {_html(round_name)}\n"
+        f"📆 {msk_date(fx.get('date'))}\n⏰ {msk_time(fx.get('date'))}\n\n"
+        f"🔮 <b>Прогноз SofaScore:</b> {_html(prediction)}"
+        f"{(' — ' + _html(percent)) if percent else ''}"
     )
     return publish_photo(card, caption)
 
@@ -450,15 +459,15 @@ def _lineup_post(api, tracked, fixture, rows, selected_team, status):
     starters, bench, lineup_status = _lineup_lists(rows, team_id)
     name = tracked.get("player_name") or "Игрок"
     if status == "starter":
-        headline = f"<b>{_html(name)}</b> в старте на сегодняшний матч!"
+        headline = f"✅ <b>{_html(name)}</b> в стартовом составе!"
     elif status == "bench":
-        headline = f"<b>{_html(name)}</b> сегодня начнёт матч на скамейке запасных"
+        headline = f"🪑 <b>{_html(name)}</b> начнёт матч на скамейке запасных"
     else:
         reason = _injury_reason(api, fx.get("id"), team_id, tracked.get("player_id"), league.get("id"), league.get("season"))
         if not reason:
             # Do not claim a reason that the provider does not supply.
             return None
-        headline = f"<b>{_html(name)}</b> не попал в заявку: {_html(reason)}"
+        headline = f"🚑 <b>{_html(name)}</b> не попал в заявку: {_html(reason)}"
     card = render_card("02_starting_xi.svg", {
         "КОМАНДА": _safe((team or {}).get("name")), "СОПЕРНИК": _safe((opponent or {}).get("name")),
         "ТУРНИР": _safe(league.get("name")), "ДАТА": msk_date(fx.get("date")),
@@ -468,7 +477,13 @@ def _lineup_post(api, tracked, fixture, rows, selected_team, status):
         "СТАТУС": "Состав SofaScore",
     }, images={"lineup_home": get_team_logo(api, (team or {}).get("id"), (team or {}).get("logo"))},
        output_name=f"xi_{fx.get('id')}.png")
-    return publish_photo(card, headline)
+    caption = (
+        f"{headline}\n\n⚔️ {_html((team or {}).get('name'))} — "
+        f"{_html((opponent or {}).get('name'))}\n"
+        f"🏁 {_html(league.get('name'))}\n"
+        f"📆 {msk_date(fx.get('date'))} · ⏰ {msk_time(fx.get('date'))}"
+    )
+    return publish_photo(card, caption)
 
 def run_football_step():
     state = read_state()
