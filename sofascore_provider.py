@@ -37,11 +37,22 @@ def _event(raw):
     season = season if isinstance(season, dict) else {}
     status = status if isinstance(status, dict) else {}
     start = native.get("startTimestamp")
-    date = datetime.fromtimestamp(start, timezone.utc).isoformat() if start else native.get("date")
-    status_type = str(status.get("type") or native.get("statusType") or "").lower()
-    status_short = "NS" if status_type in {"notstarted", "not_started"} else (
-        "FT" if status_type in {"finished", "ended"} else "1H" if status_type in {"inprogress", "live"} else "TBD"
-    )
+    try:
+        date = datetime.fromtimestamp(float(start), timezone.utc).isoformat() if start is not None else native.get("date")
+    except (TypeError, ValueError, OverflowError, OSError):
+        date = native.get("date")
+    status_type = str(status.get("type") or native.get("statusType") or status.get("description") or "").strip().casefold()
+    status_type = status_type.replace("-", "_").replace(" ", "_")
+    if status_type in {"notstarted", "not_started"}:
+        status_short = "NS"
+    elif status_type in {"finished", "ended", "after_extra_time", "after_penalties"}:
+        status_short = "FT"
+    elif status_type in {"inprogress", "in_progress", "live", "1st_half", "2nd_half", "halftime"}:
+        status_short = "1H"
+    elif status_type in {"canceled", "cancelled", "postponed", "abandoned", "suspended"}:
+        status_short = "CANC"
+    else:
+        status_short = "TBD"
     return {
         "fixture": {"id": native.get("id"), "date": date,
                     "status": {"short": status_short, "long": status.get("description") or native.get("statusDescription") or ""}},
@@ -81,6 +92,15 @@ class SofaScore:
             or "0.05"
         )
 
+    def _record_api_request(self):
+        """Count actual SofaScore/Apify HTTP calls, not cache hits."""
+        today = datetime.now(timezone.utc).date().isoformat()
+        usage = self.state.setdefault("api_usage", {"date": "", "count": 0})
+        if usage.get("date") != today:
+            usage.update({"date": today, "count": 0})
+        usage["count"] = int(usage.get("count", 0)) + 1
+        write_state(self.state)
+
     def _cached(self, key, ttl, fetch, force=False):
         now = time.time()
         cached = self.state["api_cache"].get(key)
@@ -99,6 +119,7 @@ class SofaScore:
         key = "sofa:" + route
         def fetch():
             try:
+                self._record_api_request()
                 response = self.session.get(BASE + "/" + route.lstrip("/"), timeout=20)
                 response.raise_for_status()
                 payload = response.json()
@@ -136,6 +157,7 @@ class SofaScore:
             if self.apify_max_charge:
                 params["maxTotalChargeUsd"] = self.apify_max_charge
             try:
+                self._record_api_request()
                 response = requests.post(url, params=params, json=actor_input,
                                          headers={"Authorization": "Bearer " + token,
                                                   "Content-Type": "application/json"}, timeout=90)
@@ -155,7 +177,12 @@ class SofaScore:
         params = params or {}
         ttl = ttl or 600
         if endpoint == "players":
-            pid = params.get("id") or os.environ.get("SOFASCORE_PLAYER_ID", "").strip()
+            # An explicit search query must not be overridden by the configured
+            # ID; otherwise resolve_player's keyword fallback silently repeats
+            # the ID lookup instead of searching SofaScore.
+            pid = params.get("id")
+            if not pid and not params.get("search"):
+                pid = os.environ.get("SOFASCORE_PLAYER_ID", "").strip()
             if pid:
                 actor_row = {}
                 try:
