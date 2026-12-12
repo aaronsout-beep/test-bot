@@ -175,8 +175,9 @@ class SofaScore:
         for row in rows:
             kind = str(row.get("kind") or "<missing>") if isinstance(row, dict) else "<non-object>"
             kinds[kind] = kinds.get(kind, 0) + 1
+        event_kinds = {"event", "event_detail", "team_event", "team_near_event"}
         parsed = [_event(row) for row in rows
-                  if isinstance(row, dict) and row.get("kind") in {"event", "event_detail"}]
+                  if isinstance(row, dict) and row.get("kind") in event_kinds]
         print(f"SofaScore Actor mode={mode}: rows={len(rows)}, kinds={kinds}, parsed_events={len(parsed)}")
         return parsed
 
