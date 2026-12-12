@@ -1,28 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1350" viewBox="0 0 1080 1350">
 <defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0B1A2C"/><stop offset="1" stop-color="#050B14"/></linearGradient></defs>
-<rect width="1080" height="1350" fill="url(#bg)"/>
-<circle cx="980" cy="90" r="300" fill="#152943" opacity=".22"/>
-<rect x="64" y="58" width="7" height="76" rx="3" fill="#D8B45A"/>
-<text x="94" y="100" fill="#F4F6F8" font-family="Arial" font-size="25" font-weight="700" letter-spacing="3">ФУТБОЛ • МАТЧ-ЦЕНТР</text>
-<text x="94" y="178" fill="#F4F6F8" font-family="Arial" font-size="58" font-weight="800">МАТЧ ЗАВЕРШЁН!</text>
-<text x="94" y="224" fill="#D8B45A" font-family="Arial" font-size="25" font-weight="700">{{ТУРНИР}} • {{НОМЕР_ТУРА}}</text>
-<rect x="64" y="270" width="952" height="260" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
-<text x="540" y="360" text-anchor="middle" fill="#D8B45A" font-family="Arial" font-size="36" font-weight="800">{{ПАРА_СЧЁТ}}</text>
-<text x="92" y="420" fill="#F4F6F8" font-family="Arial" font-size="23" font-weight="600">{{ДАТА}} • {{СТАДИОН}}</text>
-<text x="92" y="465" fill="#9EADBD" font-family="Arial" font-size="19">Итоговый счёт</text><rect x="64" y="560" width="450" height="260" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
-<text x="92" y="608" fill="#D8B45A" font-family="Arial" font-size="21" font-weight="700">ГОЛЫ И ПЕРЕДАЧИ</text>
-<text x="92" y="660" fill="#F4F6F8" font-family="Arial" font-size="18" font-weight="600">{{АВТОРЫ_ГОЛОВ_И_АССИСТЫ}}</text>
-<text x="92" y="705" fill="#9EADBD" font-family="Arial" font-size="19"></text><rect x="534" y="560" width="482" height="260" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
-<text x="562" y="608" fill="#D8B45A" font-family="Arial" font-size="21" font-weight="700">СОБЫТИЯ МАТЧА</text>
-<text x="562" y="660" fill="#F4F6F8" font-family="Arial" font-size="23" font-weight="600">{{КЛЮЧЕВЫЕ_СОБЫТИЯ}}</text>
-<text x="562" y="705" fill="#9EADBD" font-family="Arial" font-size="19"></text><rect x="64" y="850" width="450" height="170" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
-<text x="92" y="898" fill="#D8B45A" font-family="Arial" font-size="21" font-weight="700">КАРТОЧКИ</text>
-<text x="92" y="950" fill="#F4F6F8" font-family="Arial" font-size="17" font-weight="600">{{ЖЁЛТЫЕ_И_КРАСНЫЕ}}</text>
-<text x="92" y="995" fill="#9EADBD" font-family="Arial" font-size="19"></text><rect x="534" y="850" width="482" height="170" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
-<text x="562" y="898" fill="#D8B45A" font-family="Arial" font-size="21" font-weight="700">ЛУЧШИЙ ИГРОК МАТЧА</text>
-<text x="562" y="950" fill="#F4F6F8" font-family="Arial" font-size="23" font-weight="600">{{ИГРОК}} • {{ОЦЕНКА}}</text>
-<text x="562" y="995" fill="#9EADBD" font-family="Arial" font-size="19"></text><rect x="64" y="1050" width="952" height="150" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
-<text x="92" y="1098" fill="#D8B45A" font-family="Arial" font-size="21" font-weight="700">ТУРНИРНОЕ ПОЛОЖЕНИЕ</text>
-<text x="92" y="1150" fill="#F4F6F8" font-family="Arial" font-size="23" font-weight="600">{{ПОЛОЖЕНИЕ_ПОСЛЕ_МАТЧА}}</text>
-<text x="92" y="1195" fill="#9EADBD" font-family="Arial" font-size="19">ПОСЛЕМАТЧЕВЫЙ ОБЗОР</text>
+<rect width="1080" height="1350" fill="url(#bg)"/><circle cx="980" cy="90" r="300" fill="#152943" opacity=".22"/>
+<text x="64" y="104" fill="#F4F6F8" font-family="Arial" font-size="58" font-weight="800">МАТЧ ЗАВЕРШЁН!</text>
+<text x="66" y="155" fill="#D8B45A" font-family="Arial" font-size="29" font-weight="700">{{ТУРНИР}} • {{НОМЕР_ТУРА}}</text>
+<text x="540" y="204" text-anchor="middle" fill="#D8B45A" font-family="Arial" font-size="44" font-weight="800">ИТОГОВЫЙ СЧЁТ</text>
+<rect x="64" y="215" width="952" height="190" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
+<text x="540" y="330" text-anchor="middle" fill="#F4F6F8" font-family="Arial" font-size="36" font-weight="800">{{ПАРА_СЧЁТ}}</text>
+<rect x="64" y="445" width="585" height="745" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
+<text x="92" y="495" fill="#D8B45A" font-family="Arial" font-size="33" font-weight="800">ГОЛЫ</text>
+<text x="92" y="550" fill="#F4F6F8" font-family="Arial" font-size="27" font-weight="600">{{ГОЛЫ}}</text>
+<rect x="675" y="445" width="341" height="355" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
+<text x="705" y="495" fill="#D8B45A" font-family="Arial" font-size="31" font-weight="800">ТУРНИРНОЕ<tspan x="705" dy="38">ПОЛОЖЕНИЕ</tspan></text>
+<text x="705" y="585" fill="#F4F6F8" font-family="Arial" font-size="23" font-weight="600">{{ПОЛОЖЕНИЕ}}</text>
+<rect x="675" y="825" width="341" height="365" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
+<text x="705" y="880" fill="#D8B45A" font-family="Arial" font-size="31" font-weight="800">ЛУЧШИЙ ИГРОК</text>
+<text x="705" y="955" fill="#F4F6F8" font-family="Arial" font-size="28" font-weight="600">{{ИГРОК}}</text>
+<text x="705" y="1015" fill="#D8B45A" font-family="Arial" font-size="42" font-weight="800">{{ОЦЕНКА}}</text>
 </svg>
