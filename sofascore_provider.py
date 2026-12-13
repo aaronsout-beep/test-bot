@@ -141,6 +141,21 @@ class SofaScore:
                 raise
             raise
 
+    def _api_direct(self, route, ttl=600, force=False):
+        key = "sofa-api:" + route
+        def fetch():
+            try:
+                self._record_api_request()
+                response = self.session.get("https://api.sofascore.com/api/v1/" + route.lstrip("/"), timeout=20)
+                response.raise_for_status()
+                payload = response.json()
+                if isinstance(payload, dict) and payload.get("error"):
+                    raise FootballAPIError(f"SofaScore API host: {payload['error']}")
+                return payload if isinstance(payload, dict) else {}
+            except (requests.RequestException, ValueError) as exc:
+                raise FootballAPIError(f"Ошибка запроса SofaScore API {route}: {exc}") from exc
+        return self._cached(key, ttl, fetch, force)
+
     def _apify_configured(self):
         if self.apify_pool_url:
             return bool(self.apify_pool_secret)
@@ -522,56 +537,73 @@ class SofaScore:
     def player_heatmap(self, fixture_id, player_id):
         if not fixture_id or not player_id:
             return []
-        try:
-            payload = self._direct(
-                f"event/{int(fixture_id)}/player/{int(player_id)}/heatmap", ttl=3600
-            )
-            points = payload.get("heatmap") or []
-            points = [point for point in points
-                      if isinstance(point, dict) and point.get("x") is not None and point.get("y") is not None]
-            if points:
-                return points
-        except (FootballAPIError, TypeError, ValueError) as exc:
-            print(f"SofaScore heatmap endpoint failed for fixture={fixture_id}, player={player_id}: {exc}")
+        event_id, person_id = int(fixture_id), int(player_id)
+        route = f"event/{event_id}/player/{person_id}/heatmap"
+        for source in (self._direct, self._api_direct):
+            try:
+                payload = source(route, ttl=3600)
+                points = payload.get("heatmap") or []
+                if isinstance(points, list):
+                    points = [point for point in points
+                              if isinstance(point, dict) and point.get("x") is not None and point.get("y") is not None]
+                    if points:
+                        return points
+            except (FootballAPIError, TypeError, ValueError) as exc:
+                print(f"SofaScore heatmap request failed ({source.__name__}) for {event_id}/{person_id}: {exc}")
 
-        # The rating-breakdown endpoint also returns action coordinates.
-        try:
-            breakdown = self._direct(
-                f"event/{int(fixture_id)}/player/{int(player_id)}/rating-breakdown", ttl=3600
-            )
-        except (FootballAPIError, TypeError, ValueError) as exc:
-            print(f"SofaScore rating-breakdown fallback failed for fixture={fixture_id}, player={player_id}: {exc}")
-            return []
-        points, seen = [], set()
-        def collect(node):
-            if isinstance(node, dict):
-                coords = node.get("playerCoordinates")
-                if isinstance(coords, dict) and coords.get("x") is not None and coords.get("y") is not None:
-                    key = (coords.get("x"), coords.get("y"))
-                    if key not in seen:
-                        seen.add(key)
-                        points.append({"x": coords["x"], "y": coords["y"]})
-                for value in node.values():
-                    collect(value)
-            elif isinstance(node, list):
-                for value in node:
-                    collect(value)
-        collect(breakdown)
-        return points
+        # Use the action coordinates from rating-breakdown if no heatmap is returned.
+        route = f"event/{event_id}/player/{person_id}/rating-breakdown"
+        for source in (self._direct, self._api_direct):
+            try:
+                breakdown = source(route, ttl=3600)
+                points, seen = [], set()
+                def collect(node):
+                    if isinstance(node, dict):
+                        coords = node.get("playerCoordinates")
+                        if isinstance(coords, dict) and coords.get("x") is not None and coords.get("y") is not None:
+                            key = (coords.get("x"), coords.get("y"))
+                            if key not in seen:
+                                seen.add(key)
+                                points.append({"x": coords["x"], "y": coords["y"]})
+                        for value in node.values():
+                            collect(value)
+                    elif isinstance(node, list):
+                        for value in node:
+                            collect(value)
+                collect(breakdown)
+                if points:
+                    return points
+            except (FootballAPIError, TypeError, ValueError) as exc:
+                print(f"SofaScore rating-breakdown request failed ({source.__name__}) for {event_id}/{person_id}: {exc}")
+        print(f"SofaScore returned no heatmap/action coordinates for fixture={event_id}, player={person_id}")
+        return []
 
     def player_match_statistics(self, fixture_id, player_id):
         if not fixture_id or not player_id:
             return {}
-        try:
-            payload = self._direct(
-                f"event/{int(fixture_id)}/player/{int(player_id)}/statistics", ttl=900
-            )
-        except (FootballAPIError, TypeError, ValueError) as exc:
-            print(f"SofaScore player statistics endpoint failed for fixture={fixture_id}, player={player_id}: {exc}")
+        route = f"event/{int(fixture_id)}/player/{int(player_id)}/statistics"
+        payloads = []
+        for source in (self._direct, self._api_direct):
+            try:
+                payload = source(route, ttl=900)
+                statistics = payload.get("statistics") or {}
+                if isinstance(statistics, list):
+                    mapped = {}
+                    for entry in statistics:
+                        if not isinstance(entry, dict):
+                            continue
+                        key = entry.get("name") or entry.get("key") or entry.get("statistic")
+                        value = entry.get("value")
+                        if key and value is not None:
+                            mapped[str(key)] = value
+                    statistics = mapped or (statistics[0] if statistics and isinstance(statistics[0], dict) else {})
+                if isinstance(statistics, dict):
+                    payloads.append((len(statistics), payload, statistics))
+            except (FootballAPIError, TypeError, ValueError) as exc:
+                print(f"SofaScore player statistics request failed ({source.__name__}) for {fixture_id}/{player_id}: {exc}")
+        if not payloads:
             return {}
-        statistics = payload.get("statistics") or {}
-        if isinstance(statistics, list):
-            statistics = statistics[0] if statistics else {}
+        _, payload, statistics = max(payloads, key=lambda item: item[0])
         return {"player": payload.get("player") or {}, "statistics": statistics}
 
     def player_photo(self, player_id):
