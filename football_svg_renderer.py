@@ -330,7 +330,7 @@ def render_card(template_name, variables, *, images=None, activity=None, lineup=
         else:
             svg = svg.replace("<!--PLAYER_HEATMAP-->", "")
         if images.get("player"):
-            svg = svg.replace("</svg>", _image_tag(images["player"], 866, 202, 132, 132, 66) + "</svg>")
+            svg = svg.replace("</svg>", _image_tag(images["player"], 866, 242, 132, 132, 66) + "</svg>")
     elif images.get("player"):
         svg = svg.replace("</svg>", _image_tag(images["player"], 800, 294, 160, 160, 80) + "</svg>")
     if activity is not None:
