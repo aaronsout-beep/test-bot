@@ -5,15 +5,15 @@
 <text x="66" y="155" fill="#D8B45A" font-family="Arial" font-size="29" font-weight="700">{{ТУРНИР}} • {{НОМЕР_ТУРА}}</text>
 <text x="540" y="204" text-anchor="middle" fill="#D8B45A" font-family="Arial" font-size="44" font-weight="800">ИТОГОВЫЙ СЧЁТ</text>
 <rect x="64" y="215" width="952" height="190" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
-<text x="540" y="330" text-anchor="middle" fill="#F4F6F8" font-family="Arial" font-size="36" font-weight="800">{{ПАРА_СЧЁТ}}</text>
+<text x="540" y="330" text-anchor="middle" fill="#F4F6F8" font-family="Arial" font-size="54" font-weight="800">{{ПАРА_СЧЁТ}}</text>
 <rect x="64" y="445" width="585" height="745" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
 <text x="92" y="495" fill="#D8B45A" font-family="Arial" font-size="33" font-weight="800">ГОЛЫ</text>
-<text x="92" y="550" fill="#F4F6F8" font-family="Arial" font-size="27" font-weight="600">{{ГОЛЫ}}</text>
+<text x="92" y="550" fill="#F4F6F8" font-family="Arial" font-size="41" font-weight="600">{{ГОЛЫ}}</text>
 <rect x="675" y="445" width="341" height="355" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
-<text x="705" y="495" fill="#D8B45A" font-family="Arial" font-size="31" font-weight="800">ТУРНИРНОЕ<tspan x="705" dy="38">ПОЛОЖЕНИЕ</tspan></text>
-<text x="705" y="585" fill="#F4F6F8" font-family="Arial" font-size="23" font-weight="600">{{ПОЛОЖЕНИЕ}}</text>
+<text x="705" y="495" fill="#D8B45A" font-family="Arial" font-size="31" font-weight="800">ТАБЛИЦА</text>
+<text x="705" y="550" fill="#F4F6F8" font-family="Arial" font-size="34" font-weight="600">{{ПОЛОЖЕНИЕ}}</text>
 <rect x="675" y="825" width="341" height="365" rx="22" fill="#101F31" stroke="#2A3B50" stroke-width="2"/>
 <text x="705" y="880" fill="#D8B45A" font-family="Arial" font-size="31" font-weight="800">ЛУЧШИЙ ИГРОК</text>
-<text x="705" y="955" fill="#F4F6F8" font-family="Arial" font-size="28" font-weight="600">{{ИГРОК}}</text>
-<text x="705" y="1015" fill="#D8B45A" font-family="Arial" font-size="42" font-weight="800">{{ОЦЕНКА}}</text>
+<text x="705" y="955" fill="#F4F6F8" font-family="Arial" font-size="42" font-weight="600">{{ИГРОК}}</text>
+<text x="705" y="1080" fill="#D8B45A" font-family="Arial" font-size="42" font-weight="800">{{ОЦЕНКА}}</text>
 </svg>
