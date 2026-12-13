@@ -510,33 +510,73 @@ def _event_lines(api, fixture_id, league_id=None, season=None):
             "\n".join(cards) or "Карточки не отмечены")
 
 def _player_fixture_stat(api, fixture_id, player_id, league_id=None, season=None):
-    if league_id and season and not (_coverage(api, league_id, season).get("fixtures") or {}).get("statistics_players"):
-        return None
+    lineup_row = None
+    lineup_stat = {}
+    player = {}
     rows = api.get("fixtures/players", {"fixture": fixture_id}, ttl=600)
     for team in rows:
         for row in team.get("players") or []:
             p = row.get("player") or {}
             if str(p.get("id")) == str(player_id):
-                stat = (row.get("statistics") or [{}])[0]
-                goals = stat.get("goals") or {}
-                passes = stat.get("passes") or {}
-                shots = stat.get("shots") or {}
-                dribbles = stat.get("dribbles") or {}
-                tackles = stat.get("tackles") or {}
-                crosses = stat.get("crosses") or {}
-                return {
-                    "player": p, "rating": stat.get("games", {}).get("rating"),
-                    "minutes": stat.get("games", {}).get("minutes"),
-                    "goals": goals.get("total"), "assists": goals.get("assists"),
-                    "key_passes": passes.get("key"), "accurate_passes": passes.get("accurate"),
-                    "total_passes": passes.get("total"), "pass_accuracy": passes.get("accuracy"),
-                    "crosses": crosses.get("total"), "accurate_crosses": crosses.get("accurate"),
-                    "shots": shots.get("total"), "on_target": shots.get("on"),
-                    "touches": stat.get("touches"), "dribbles": dribbles.get("success"),
-                    "tackles": tackles.get("won"), "interceptions": tackles.get("interceptions"),
-                    "total_distance": stat.get("distance"),
-                }
-    return None
+                lineup_row = row
+                player = p
+                lineup_stat = (row.get("statistics") or [{}])[0]
+                break
+        if lineup_row:
+            break
+
+    detailed = {}
+    fetch_stats = getattr(api, "player_match_statistics", None)
+    if callable(fetch_stats):
+        try:
+            response = fetch_stats(fixture_id, player_id) or {}
+            detailed = response.get("statistics") or {}
+            if isinstance(detailed, list):
+                detailed = detailed[0] if detailed else {}
+            player = player or response.get("player") or {}
+        except (AttributeError, TypeError, ValueError) as exc:
+            print(f"Could not read SofaScore player statistics: {exc}")
+
+    def pick(source, *keys):
+        for key in keys:
+            value = source.get(key)
+            if value not in (None, ""):
+                return value
+        return None
+
+    line_games = lineup_stat.get("games") or {}
+    line_goals = lineup_stat.get("goals") or {}
+    line_passes = lineup_stat.get("passes") or {}
+    line_shots = lineup_stat.get("shots") or {}
+    line_dribbles = lineup_stat.get("dribbles") or {}
+    line_tackles = lineup_stat.get("tackles") or {}
+    line_crosses = lineup_stat.get("crosses") or {}
+    def metric(keys, fallback=None):
+        value = pick(detailed, *keys)
+        return value if value is not None else fallback
+
+    if not detailed and not player:
+        return None
+    return {
+        "player": player,
+        "rating": metric(("rating",), line_games.get("rating")),
+        "minutes": metric(("minutesPlayed", "minutes", "minutes_played"), line_games.get("minutes")),
+        "goals": metric(("goals", "goal"), line_goals.get("total")),
+        "assists": metric(("goalAssist", "assists", "goal_assist"), line_goals.get("assists")),
+        "key_passes": metric(("keyPasses", "keyPass", "key_passes"), line_passes.get("key")),
+        "accurate_passes": metric(("accuratePasses", "accuratePass", "accurate_pass"), line_passes.get("accurate")),
+        "total_passes": metric(("totalPasses", "totalPass", "total_passes"), line_passes.get("total")),
+        "pass_accuracy": metric(("accuratePassesPercentage", "passAccuracy", "pass_accuracy"), line_passes.get("accuracy")),
+        "crosses": metric(("totalCrosses", "totalCross", "crosses"), line_crosses.get("total")),
+        "accurate_crosses": metric(("accurateCrosses", "accurateCross", "accurate_crosses"), line_crosses.get("accurate")),
+        "shots": metric(("totalShots", "shots", "total_shots"), line_shots.get("total")),
+        "on_target": metric(("shotsOnTarget", "onTarget", "shots_on_target"), line_shots.get("on")),
+        "touches": metric(("touches",), lineup_stat.get("touches")),
+        "dribbles": metric(("successfulDribbles", "successfulDribble", "dribbles"), line_dribbles.get("success")),
+        "total_distance": metric(("totalDistance", "totalDistanceCovered", "total_distance"), lineup_stat.get("distance")),
+        "tackles": metric(("tackles", "tacklesWon", "tackles_won"), line_tackles.get("won")),
+        "interceptions": metric(("interceptions",), line_tackles.get("interceptions")),
+    }
 
 def _metric_text(stats):
     def nonzero(value):
@@ -620,18 +660,20 @@ def _post_match(api, tracked, fixture, state):
         for item in str(value or "").split(" • "):
             match = re.match(r"(.+?):\s*(\d+)\s*место,\s*(\d+)\s*очков", item)
             if match:
-                lines.extend((match.group(1), f"Место — {match.group(2)}",
-                              f"Кол-во очков — {match.group(3)}", ""))
+                lines.extend((match.group(1), f"- {match.group(2)} место",
+                              f"- {match.group(3)} очк", ""))
             elif item.strip():
                 lines.append(item.strip())
         return "\n".join(lines).strip() or "Турнирное положение недоступно"
 
     standing_text = standings_card(standings)
+    best_parts = str(best or "").split()
+    best_card_name = "\n".join((best_parts[0], " ".join(best_parts[1:]))) if len(best_parts) > 1 else best
     card = render_card("03_full_time.svg", {
         "ТУРНИР": _safe(league.get("name")), "НОМЕР_ТУРА": _safe(league.get("round"), "Этап не указан"),
         "ПАРА_СЧЁТ": f"{_safe(home.get('name'))}  {score}  {_safe(away.get('name'))}",
         "ГОЛЫ": graphic_goals, "ПОЛОЖЕНИЕ": standing_text,
-        "ИГРОК": best, "ОЦЕНКА": rating,
+        "ИГРОК": best_card_name, "ОЦЕНКА": rating,
     }, images={"home_logo": get_team_logo(api, home.get("id"), home.get("logo")),
                "away_logo": get_team_logo(api, away.get("id"), away.get("logo"))},
        output_name=f"ft_{fixture_id}.png")
