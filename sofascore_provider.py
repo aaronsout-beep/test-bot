@@ -526,17 +526,68 @@ class SofaScore:
             payload = self._direct(
                 f"event/{int(fixture_id)}/player/{int(player_id)}/heatmap", ttl=3600
             )
-        except (FootballAPIError, TypeError, ValueError):
+            points = payload.get("heatmap") or []
+            points = [point for point in points
+                      if isinstance(point, dict) and point.get("x") is not None and point.get("y") is not None]
+            if points:
+                return points
+        except (FootballAPIError, TypeError, ValueError) as exc:
+            print(f"SofaScore heatmap endpoint failed for fixture={fixture_id}, player={player_id}: {exc}")
+
+        # The rating-breakdown endpoint also returns action coordinates.
+        try:
+            breakdown = self._direct(
+                f"event/{int(fixture_id)}/player/{int(player_id)}/rating-breakdown", ttl=3600
+            )
+        except (FootballAPIError, TypeError, ValueError) as exc:
+            print(f"SofaScore rating-breakdown fallback failed for fixture={fixture_id}, player={player_id}: {exc}")
             return []
-        points = payload.get("heatmap") or []
-        return [point for point in points
-                if isinstance(point, dict) and point.get("x") is not None and point.get("y") is not None]
+        points, seen = [], set()
+        def collect(node):
+            if isinstance(node, dict):
+                coords = node.get("playerCoordinates")
+                if isinstance(coords, dict) and coords.get("x") is not None and coords.get("y") is not None:
+                    key = (coords.get("x"), coords.get("y"))
+                    if key not in seen:
+                        seen.add(key)
+                        points.append({"x": coords["x"], "y": coords["y"]})
+                for value in node.values():
+                    collect(value)
+            elif isinstance(node, list):
+                for value in node:
+                    collect(value)
+        collect(breakdown)
+        return points
+
+    def player_match_statistics(self, fixture_id, player_id):
+        if not fixture_id or not player_id:
+            return {}
+        try:
+            payload = self._direct(
+                f"event/{int(fixture_id)}/player/{int(player_id)}/statistics", ttl=900
+            )
+        except (FootballAPIError, TypeError, ValueError) as exc:
+            print(f"SofaScore player statistics endpoint failed for fixture={fixture_id}, player={player_id}: {exc}")
+            return {}
+        statistics = payload.get("statistics") or {}
+        if isinstance(statistics, list):
+            statistics = statistics[0] if statistics else {}
+        return {"player": payload.get("player") or {}, "statistics": statistics}
 
     def player_photo(self, player_id):
         if not player_id:
             return None
         target = ASSETS / "players" / f"sofascore_{int(player_id)}.png"
-        return self.download_image(f"{BASE}/player/{int(player_id)}/image", target)
+        candidates = (
+            f"https://img.sofascore.com/api/v1/player/{int(player_id)}/image",
+            f"{BASE}/player/{int(player_id)}/image",
+            f"https://api.sofascore.com/api/v1/player/{int(player_id)}/image",
+        )
+        for url in candidates:
+            image = self.download_image(url, target)
+            if image:
+                return image
+        return None
 
     @staticmethod
     def download_image(url, target):
@@ -548,8 +599,8 @@ class SofaScore:
         try:
             response = requests.get(url, headers={
                 "User-Agent": "Mozilla/5.0",
-                "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-                "Referer": "https://www.sofascore.com/",
+                "Accept": "image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5",
+                "Referer": "https://www.sofascore.com/ru/",
                 "Origin": "https://www.sofascore.com",
             }, timeout=20)
             response.raise_for_status()
