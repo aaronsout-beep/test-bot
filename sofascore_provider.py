@@ -19,6 +19,7 @@ from glossary import ru_injury, ru_name
 
 BASE = "https://www.sofascore.com/api/v1"
 ACTOR = "rl1987/sofascore-api-scraper"
+HEATMAP_ACTOR = "abotapi/sofascore-scraper"
 
 
 def _event(raw):
@@ -86,6 +87,7 @@ class SofaScore:
         self.session.headers.update({"User-Agent": "Mozilla/5.0 (compatible; BotFleetControl/1.0)", "Accept": "application/json",
                                     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8", "X-Language": "ru",
                                     "Referer": "https://www.sofascore.com/ru/"})
+        self.crawlora_api_key = (os.environ.get("CRAWLORA_API_KEY") or "").strip()
         self.apify_pool_url = (os.environ.get("APIFY_POOL_URL") or "").strip().rstrip("/")
         self.apify_pool_secret = (os.environ.get("APIFY_POOL_SECRET") or "").strip()
         self.apify_token = (os.environ.get("APIFY_TOKEN") or "").strip()
@@ -156,17 +158,93 @@ class SofaScore:
                 raise FootballAPIError(f"Ошибка запроса SofaScore API {route}: {exc}") from exc
         return self._cached(key, ttl, fetch, force)
 
+    def _crawlora_player_data(self, endpoint, fixture_id, player_id):
+        """Fetch one player's match data from Crawlora and cache it for one day."""
+        if not self.crawlora_api_key or not fixture_id or not player_id:
+            return {}
+        event_id, person_id = str(fixture_id), str(player_id)
+        key = f"crawlora:{endpoint}:{event_id}:{person_id}"
+
+        def fetch():
+            url = f"https://api.crawlora.net/api/v1/sofascore/{endpoint}"
+            try:
+                self._record_api_request()
+                response = self.session.get(
+                    url,
+                    params={"id": event_id, "player_id": person_id},
+                    headers={"x-api-key": self.crawlora_api_key, "Accept": "application/json"},
+                    timeout=30,
+                )
+                if response.status_code == 404:
+                    return {}
+                response.raise_for_status()
+                payload = response.json()
+                if not isinstance(payload, dict):
+                    return {}
+                code = payload.get("code")
+                if code not in (None, 200, "200"):
+                    raise FootballAPIError(
+                        f"Crawlora returned code {code}: {payload.get('msg') or 'no details'}"
+                    )
+                data = payload.get("data") or {}
+                return data if isinstance(data, dict) else {}
+            except (requests.RequestException, ValueError) as exc:
+                raise FootballAPIError(f"Crawlora {endpoint} request failed: {exc}") from exc
+
+        try:
+            return self._cached(key, 86400, fetch)
+        except FootballAPIError as exc:
+            print(f"Crawlora {endpoint} failed for fixture={event_id}, player={person_id}: {exc}")
+            return {}
+
+    @staticmethod
+    def _crawlora_statistics(data):
+        raw = data.get("statistics") or {}
+        if not isinstance(raw, dict):
+            return {}
+        aliases = {
+            "total_pass": "totalPass", "accurate_pass": "accuratePass",
+            "total_cross": "totalCross", "accurate_cross": "accurateCross",
+            "shots_total": "totalShots", "total_shots": "totalShots",
+            "successful_dribbles": "successfulDribbles", "dribbles_won": "successfulDribbles",
+            "total_distance_covered": "totalDistanceCovered", "total_distance": "totalDistance",
+            "tackles_won": "tacklesWon", "interceptions": "interceptions",
+            "minutes_played": "minutesPlayed", "key_passes": "keyPasses",
+            "accurate_passes_percentage": "accuratePassesPercentage",
+            "pass_accuracy": "passAccuracy", "shots_on_target": "shotsOnTarget",
+            "goal_assist": "goalAssist",
+        }
+        normalized = {}
+        for key, value in raw.items():
+            if value is None:
+                continue
+            name = str(key)
+            if name in aliases:
+                target = aliases[name]
+            else:
+                parts = name.split("_")
+                target = parts[0] + "".join(part[:1].upper() + part[1:] for part in parts[1:])
+            normalized[target] = value
+        accurate = normalized.get("accuratePass") or normalized.get("accuratePasses")
+        total = normalized.get("totalPass") or normalized.get("totalPasses")
+        if not normalized.get("passAccuracy") and not normalized.get("accuratePassesPercentage") and accurate is not None and total:
+            try:
+                normalized["passAccuracy"] = round(float(accurate) * 100 / float(total), 1)
+            except (TypeError, ValueError, ZeroDivisionError):
+                pass
+        return normalized
+
     def _apify_configured(self):
         if self.apify_pool_url:
             return bool(self.apify_pool_secret)
         return bool(self.apify_token)
 
-    def _actor(self, actor_input):
+    def _actor(self, actor_input, actor_id=ACTOR, ttl=900, timeout=90):
         if not self.apify_enabled or not self._apify_configured():
             raise FootballAPIError("Для резервного Apify-запроса настройте общий Apify pool (APIFY_POOL_URL и APIFY_POOL_SECRET) либо APIFY_TOKEN. Резерв можно отключить переменной SOFASCORE_APIFY_FALLBACK_ENABLED=0.")
-        key = "apify:" + json.dumps(actor_input, sort_keys=True)
+        key = "apify:" + actor_id + ":" + json.dumps(actor_input, sort_keys=True)
         def fetch():
-            actor_path = ACTOR.replace("/", "~")
+            actor_path = actor_id.replace("/", "~")
             if self.apify_pool_url:
                 url = f"{self.apify_pool_url}/v1/actors/{actor_path}/run-sync-get-dataset-items"
                 token = self.apify_pool_secret
@@ -181,13 +259,13 @@ class SofaScore:
                 self._record_api_request()
                 response = requests.post(url, params=params, json=actor_input,
                                          headers={"Authorization": "Bearer " + token,
-                                                  "Content-Type": "application/json"}, timeout=90)
+                                                  "Content-Type": "application/json"}, timeout=timeout)
                 response.raise_for_status()
                 result = response.json()
                 return result if isinstance(result, list) else []
             except (requests.RequestException, ValueError) as exc:
                 raise FootballAPIError(f"Ошибка запуска резервного SofaScore Actor: {exc}") from exc
-        return self._cached(key, 900, fetch)
+        return self._cached(key, ttl, fetch)
 
     def _actor_events(self, mode, **kwargs):
         rows = self._actor({"mode": mode, "sport": "football", "maxPages": 1,
@@ -534,6 +612,108 @@ class SofaScore:
                 return image
         return None
 
+    def _match_enrichment(self, fixture_id):
+        """Fetch one match with player stats and heatmaps through the dedicated Actor."""
+        if not fixture_id or not self.apify_enabled or not self._apify_configured():
+            return {}
+        event_id = str(fixture_id)
+        actor_input = {
+            "mode": "url",
+            "urls": [f"https://www.sofascore.com/event/{event_id}"],
+            "sports": ["football"],
+            "includeStatistics": True,
+            "includeLineups": True,
+            "includeIncidents": False,
+            "includeOdds": False,
+            "includeVotes": False,
+            "includeH2H": False,
+            "includeShotmap": False,
+            "includePlayerHeatmaps": False,  # This Actor fetches heatmaps for every player; keep bulk collection off.
+            "includeStandings": False,
+            "includeSquad": False,
+            "maxItems": 1,
+        }
+        try:
+            rows = self._actor(actor_input, actor_id=HEATMAP_ACTOR, ttl=86400, timeout=300)
+        except FootballAPIError as exc:
+            print(f"SofaScore player-enrichment Actor failed for fixture={event_id}: {exc}")
+            return {}
+        row = next((item for item in rows if isinstance(item, dict)
+                    and str(item.get("id") or (item.get("event") or {}).get("id")) == event_id), None)
+        if row is None:
+            row = next((item for item in rows if isinstance(item, dict)), {})
+        print(
+            f"SofaScore player-enrichment Actor fixture={event_id}: rows={len(rows)}, "
+            f"heatmap_rows={len(row.get('playerHeatmaps') or []) if isinstance(row, dict) and isinstance(row.get('playerHeatmaps'), list) else 0}"
+        )
+        return row if isinstance(row, dict) else {}
+
+    @staticmethod
+    def _tree_nodes(value):
+        if isinstance(value, dict):
+            yield value
+            for child in value.values():
+                yield from SofaScore._tree_nodes(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from SofaScore._tree_nodes(child)
+
+    @staticmethod
+    def _id_matches(node, player_id):
+        expected = str(player_id)
+        player = node.get("player") if isinstance(node.get("player"), dict) else {}
+        return any(str(value) == expected for value in (
+            node.get("playerId"), node.get("player_id"), node.get("id"),
+            player.get("id"), player.get("playerId"),
+        ) if value is not None)
+
+    @staticmethod
+    def _stat_mapping(value):
+        if isinstance(value, list):
+            mapped = {}
+            for entry in value:
+                if isinstance(entry, dict):
+                    key = entry.get("name") or entry.get("key") or entry.get("statistic")
+                    val = entry.get("value")
+                    if key is not None and val is not None:
+                        mapped[str(key)] = val
+            return mapped or (value[0] if value and isinstance(value[0], dict) else {})
+        return value if isinstance(value, dict) else {}
+
+    def _enriched_player_stats(self, fixture_id, player_id):
+        match = self._match_enrichment(fixture_id)
+        # Prefer the normalized lineups, then inspect raw payloads for Actor versions
+        # that nest the player data differently.
+        for root in (match.get("lineups"), match.get("raw"), match):
+            if not root:
+                continue
+            for node in self._tree_nodes(root):
+                if not self._id_matches(node, player_id):
+                    continue
+                player = node.get("player") if isinstance(node.get("player"), dict) else {}
+                stats = node.get("statistics") or node.get("stats") or player.get("statistics") or player.get("stats")
+                stats = self._stat_mapping(stats)
+                if stats:
+                    return {"player": player, "statistics": stats}
+        return {}
+
+    @staticmethod
+    def _heatmap_points(value):
+        points = []
+        for node in SofaScore._tree_nodes(value):
+            x, y = node.get("x"), node.get("y")
+            if x is None or y is None:
+                position = node.get("position") or node.get("coordinates") or {}
+                if isinstance(position, dict):
+                    x, y = position.get("x"), position.get("y")
+            if x is None or y is None:
+                continue
+            try:
+                points.append({"x": float(x), "y": float(y)})
+            except (TypeError, ValueError):
+                continue
+        return points
+
     def player_heatmap(self, fixture_id, player_id):
         if not fixture_id or not player_id:
             return []
@@ -551,6 +731,12 @@ class SofaScore:
             except (FootballAPIError, TypeError, ValueError) as exc:
                 print(f"SofaScore heatmap request failed ({source.__name__}) for {event_id}/{person_id}: {exc}")
 
+        if self.crawlora_api_key:
+            data = self._crawlora_player_data("event-player-heatmap", event_id, person_id)
+            points = self._heatmap_points(data.get("points") or [])
+            if points:
+                print(f"Crawlora heatmap loaded for fixture={event_id}, player={person_id}, points={len(points)}")
+                return points
         # Use the action coordinates from rating-breakdown if no heatmap is returned.
         route = f"event/{event_id}/player/{person_id}/rating-breakdown"
         for source in (self._direct, self._api_direct):
@@ -601,6 +787,22 @@ class SofaScore:
                     payloads.append((len(statistics), payload, statistics))
             except (FootballAPIError, TypeError, ValueError) as exc:
                 print(f"SofaScore player statistics request failed ({source.__name__}) for {fixture_id}/{player_id}: {exc}")
+        if not payloads and self.crawlora_api_key:
+            data = self._crawlora_player_data("event-player-statistics", fixture_id, player_id)
+            statistics = self._crawlora_statistics(data)
+            if statistics:
+                payloads.append((len(statistics), {
+                    "player": data.get("player") or {}, "statistics": statistics
+                }, statistics))
+                print(
+                    f"Crawlora player statistics loaded for fixture={fixture_id}, "
+                    f"player={player_id}, fields={len(statistics)}"
+                )
+        if not payloads:
+            enriched = self._enriched_player_stats(fixture_id, player_id)
+            if enriched:
+                stats = enriched.get("statistics") or {}
+                payloads.append((len(stats), enriched, stats))
         if not payloads:
             return {}
         _, payload, statistics = max(payloads, key=lambda item: item[0])
