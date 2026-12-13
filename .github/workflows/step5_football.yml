@@ -53,6 +53,7 @@ jobs:
           APIFY_POOL_URL: ${{ secrets.APIFY_POOL_URL }}
           APIFY_POOL_SECRET: ${{ secrets.APIFY_POOL_SECRET }}
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          CRAWLORA_API_KEY: ${{ secrets.CRAWLORA_API_KEY }}
           APIFY_MAX_TOTAL_CHARGE_USD: ${{ secrets.APIFY_MAX_TOTAL_CHARGE_USD }}
           GEMINI_FREE_KEYS: ${{ secrets.GEMINI_FREE_KEYS }}
           GEMINI_QUOTA_URL: ${{ secrets.GEMINI_QUOTA_URL }}
