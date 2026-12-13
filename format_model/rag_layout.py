@@ -25,7 +25,7 @@ from pathlib import Path
 import requests
 
 EXAMPLES_PATH = Path(
-    os.environ.get("FORMAT_EXAMPLES_PATH", "format_model/examples.jsonl")
+    os.environ.get("FORMAT_EXAMPLES_PATH", "examples.jsonl")
 ).resolve()
 
 # TOP_K=2 — двух коротких примеров достаточно; длинный prompt ухудшает качество.
@@ -71,6 +71,8 @@ _STRUCTURAL_PATTERNS: list[tuple[str, re.Pattern, float]] = [
     ("has_alert_emoji",     re.compile(r"[🚨❗‼️]"),                      0.10),
     # Перенос внутри числа/времени (типичный баг: «18:\n30»)
     ("has_broken_number",   re.compile(r"\d:\s*\n\s*\d"),                 0.30),
+    ("has_bracket_rank",    re.compile(r"\[\d+\]"),                       0.25),
+    ("has_match_time",      re.compile(r"\d{1,2}:\d{2}"),                 0.15),
 ]
 
 # Теги из examples.jsonl → сигнатуры, которые они усиливают при совпадении.
@@ -83,6 +85,9 @@ _TAG_TO_SIGNATURES: dict[str, set[str]] = {
     "extralinebreakes": {"has_blockquote", "has_speaker_emoji", "has_alert_emoji", "has_bold"},
     "extraemoji":       {"has_alert_emoji", "has_speaker_emoji"},
     "extrabold":        {"has_bold", "has_broken_number"},
+    "broken_score":     {"has_broken_number"},
+    "numbered_list":    {"has_numbered_list", "has_bracket_rank", "has_flag_emoji", "has_broken_number"},
+    "match_schedule":   {"has_match_time", "has_broken_number", "has_flag_emoji", "has_bold"},
     "extraquote":       {"has_blockquote", "has_guillemets", "has_speaker_emoji"},
     "extrahashtags":    {"has_hashtag_body", "has_guillemets"},
     "source_brackets":  {"has_source_brackets", "has_alert_emoji"},
@@ -210,9 +215,17 @@ def build_layout_prompt(candidate_text: str, selected_examples: list[dict]) -> s
     rules = (
         "Ты валидатор верстки Telegram parse_mode=HTML.\n"
         "Исправляй ТОЛЬКО форматирование: переносы строк, абзацы, расположение эмодзи, HTML-теги.\n"
-        "Не меняй факты, имена, числа, смысл и язык.\n"
+        "Не меняй факты, имена, числа, смысл и язык. Не добавляй и не удаляй слова.\n"
         "Разрешенные теги: <b>, </b>, <blockquote>, </blockquote>.\n"
-        "Нельзя добавлять ссылки, markdown и другие теги.\n"
+        "Нельзя добавлять ссылки, markdown и другие теги.\n\n"
+        "Критические правила:\n"
+        "1) Счёт и время НИКОГДА не разрывать: «2:1», «03:00», «19:30» — всегда в одной строке.\n"
+        "   Если видишь «2:\\n1» или «04:\\n00» — склеить.\n"
+        "2) Нумерованные списки (1), [20], •): каждый пункт — отдельная строка.\n"
+        "   Не смешивать несколько пунктов в одну строку и не разрывать один пункт на две.\n"
+        "3) <b> только для: имени спикера (🎙), короткого заголовка секции (до 6 слов), "
+        "вопроса интервью (❓). НЕ выделять жирным абзацы, расписание, счёт, время, имена в списках.\n"
+        "4) Если сомневаешься — оставь текст как есть, не придумывай структуру.\n\n"
         'Верни ТОЛЬКО JSON без пояснений и без markdown:\n'
         '{"ok":true,"issues":[],"fixed_text":"текст"}\n'
         'или\n'
