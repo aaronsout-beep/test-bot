@@ -220,9 +220,18 @@ def render_card(template_name, variables, *, images=None, activity=None, lineup=
                 count=1,
             )
         elif key == "ПАРА_СЧЁТ":
-            fitted_size = max(22, min(36, round(36 * 30 / max(len(value_text), 30))))
+            fitted_size = max(30, min(54, round(54 * 26 / max(len(value_text), 26))))
             svg = re.sub(
-                r'(font-size=")36(" font-weight="800">)' + re.escape(placeholder),
+                r'(font-size=")54(" font-weight="800">)' + re.escape(placeholder),
+                rf'\g<1>{fitted_size}\g<2>{placeholder}',
+                svg,
+                count=1,
+            )
+        elif template_name == "03_full_time.svg" and key == "ИГРОК":
+            longest = max((len(line) for line in value_text.splitlines()), default=1)
+            fitted_size = max(28, min(42, round(42 * 14 / max(longest, 14))))
+            svg = re.sub(
+                r'(font-size=")42(" font-weight="600">)' + re.escape(placeholder),
                 rf'\g<1>{fitted_size}\g<2>{placeholder}',
                 svg,
                 count=1,
@@ -285,7 +294,7 @@ def render_card(template_name, variables, *, images=None, activity=None, lineup=
                     line_gap = max(28, min(44, 255 // max(1, line_count - 1)))
                     injury_font_size = max(28, min(46, line_gap + 2))
                 else:
-                    line_gap = 46 if key in {"ПОСЛЕДНИЕ_МАТЧИ_ДОМА", "ПОСЛЕДНИЕ_МАТЧИ_ГОСТЕЙ"} else 38 if key == "ГОЛЫ" else 30
+                    line_gap = 54 if key == "ГОЛЫ" else 36 if key == "ПОЛОЖЕНИЕ" else 50 if key == "ИГРОК" else 46 if key in {"ПОСЛЕДНИЕ_МАТЧИ_ДОМА", "ПОСЛЕДНИЕ_МАТЧИ_ГОСТЕЙ"} else 30
                 spans = "".join(
                     f'<tspan x="{x}" dy="{0 if i == 0 else 18 if key == "ТРАВМЫ_И_ДИСКВАЛИФИКАЦИИ" and not line else line_gap}"'
                     + (f' font-size="{injury_font_size + 2}" font-weight="800" fill="#D8B45A"'
@@ -305,9 +314,9 @@ def render_card(template_name, variables, *, images=None, activity=None, lineup=
             svg = svg.replace("</svg>", _image_tag(images["home_logo"], 910, 32, 96, 96, 48) + "</svg>")
     elif template_name in {"01_match_day.svg", "03_full_time.svg"}:
         if images.get("home_logo"):
-            svg = svg.replace("</svg>", _image_tag(images["home_logo"], 100, 220 if template_name == "01_match_day.svg" else 316, 64, 64, 32) + "</svg>")
+            svg = svg.replace("</svg>", _image_tag(images["home_logo"], 100, 220 if template_name == "01_match_day.svg" else 284, 64, 64, 32) + "</svg>")
         if images.get("away_logo"):
-            svg = svg.replace("</svg>", _image_tag(images["away_logo"], 916, 220 if template_name == "01_match_day.svg" else 316, 64, 64, 32) + "</svg>")
+            svg = svg.replace("</svg>", _image_tag(images["away_logo"], 916, 220 if template_name == "01_match_day.svg" else 284, 64, 64, 32) + "</svg>")
     else:
         if images.get("home_logo"):
             svg = svg.replace("</svg>", _image_tag(images["home_logo"], 875, 345, 64, 64, 32) + "</svg>")
