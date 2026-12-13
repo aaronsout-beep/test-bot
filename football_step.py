@@ -540,7 +540,12 @@ def _player_fixture_stat(api, fixture_id, player_id, league_id=None, season=None
     def pick(source, *keys):
         for key in keys:
             value = source.get(key)
-            if value not in (None, ""):
+            if value in (None, ""):
+                continue
+            if isinstance(value, dict):
+                value = next((value[k] for k in ("value", "total", "count", "percentage")
+                              if value.get(k) is not None), None)
+            if value is not None:
                 return value
         return None
 
@@ -564,18 +569,18 @@ def _player_fixture_stat(api, fixture_id, player_id, league_id=None, season=None
         "goals": metric(("goals", "goal"), line_goals.get("total")),
         "assists": metric(("goalAssist", "assists", "goal_assist"), line_goals.get("assists")),
         "key_passes": metric(("keyPasses", "keyPass", "key_passes"), line_passes.get("key")),
-        "accurate_passes": metric(("accuratePasses", "accuratePass", "accurate_pass"), line_passes.get("accurate")),
-        "total_passes": metric(("totalPasses", "totalPass", "total_passes"), line_passes.get("total")),
+        "accurate_passes": metric(("accuratePasses", "accuratePass", "accurate_pass", "accurate_passes"), line_passes.get("accurate")),
+        "total_passes": metric(("totalPasses", "totalPass", "total_pass", "total_passes"), line_passes.get("total")),
         "pass_accuracy": metric(("accuratePassesPercentage", "passAccuracy", "pass_accuracy"), line_passes.get("accuracy")),
-        "crosses": metric(("totalCrosses", "totalCross", "crosses"), line_crosses.get("total")),
-        "accurate_crosses": metric(("accurateCrosses", "accurateCross", "accurate_crosses"), line_crosses.get("accurate")),
+        "crosses": metric(("totalCrosses", "totalCross", "total_cross", "crosses"), line_crosses.get("total")),
+        "accurate_crosses": metric(("accurateCrosses", "accurateCross", "accurate_cross", "accurate_crosses"), line_crosses.get("accurate")),
         "shots": metric(("totalShots", "shots", "total_shots"), line_shots.get("total")),
         "on_target": metric(("shotsOnTarget", "onTarget", "shots_on_target"), line_shots.get("on")),
         "touches": metric(("touches",), lineup_stat.get("touches")),
-        "dribbles": metric(("successfulDribbles", "successfulDribble", "dribbles"), line_dribbles.get("success")),
+        "dribbles": metric(("successfulDribbles", "successfulDribble", "successful_dribbles", "dribbles"), line_dribbles.get("success")),
         "total_distance": metric(("totalDistance", "totalDistanceCovered", "total_distance"), lineup_stat.get("distance")),
-        "tackles": metric(("tackles", "tacklesWon", "tackles_won"), line_tackles.get("won")),
-        "interceptions": metric(("interceptions",), line_tackles.get("interceptions")),
+        "tackles": metric(("tackles", "tacklesWon", "tackleWon", "tackles_won"), line_tackles.get("won")),
+        "interceptions": metric(("interceptions", "interception"), line_tackles.get("interceptions")),
     }
 
 def _metric_text(stats):
