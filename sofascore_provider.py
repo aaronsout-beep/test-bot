@@ -1,4 +1,4 @@
-"""SofaScore data adapter with an active-by-default Apify fallback.
+"""SofaScore data adapter with Crawlora and Apify as ordered fallbacks.
 
 The adapter exposes the small API-Football-shaped interface used by football_step.py
 so the card generation logic can keep consuming one normalized event/player shape.
@@ -10,7 +10,7 @@ import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import requests
 
@@ -101,7 +101,7 @@ class SofaScore:
         )
 
     def _record_api_request(self):
-        """Count actual SofaScore/Apify HTTP calls, not cache hits."""
+        """Count actual SofaScore/Crawlora/Apify HTTP calls, not cache hits."""
         today = datetime.now(timezone.utc).date().isoformat()
         usage = self.state.setdefault("api_usage", {"date": "", "count": 0})
         if usage.get("date") != today:
@@ -138,10 +138,17 @@ class SofaScore:
                 raise FootballAPIError(f"Ошибка запроса SofaScore {route}: {exc}") from exc
         try:
             return self._cached(key, ttl, fetch, force)
-        except FootballAPIError:
-            if not self.apify_enabled or not self._apify_configured():
-                raise
-            raise
+        except FootballAPIError as direct_error:
+            try:
+                return self._api_direct(route, ttl, force)
+            except FootballAPIError as api_error:
+                try:
+                    result = self._crawlora_route(route, ttl, force)
+                    print(f"Crawlora fallback loaded SofaScore route={route}")
+                    return result
+                except (FootballAPIError, TypeError, ValueError, KeyError) as crawlora_error:
+                    print(f"Crawlora fallback failed for SofaScore route={route}: {crawlora_error}")
+                    raise direct_error from api_error
 
     def _api_direct(self, route, ttl=600, force=False):
         key = "sofa-api:" + route
@@ -157,6 +164,206 @@ class SofaScore:
             except (requests.RequestException, ValueError) as exc:
                 raise FootballAPIError(f"Ошибка запроса SofaScore API {route}: {exc}") from exc
         return self._cached(key, ttl, fetch, force)
+
+    def _crawlora_request(self, endpoint, params, ttl=600, force=False):
+        """Call Crawlora as the first reserve after both official SofaScore hosts."""
+        if not self.crawlora_api_key:
+            raise FootballAPIError("CRAWLORA_API_KEY is not configured")
+        query = urlencode(sorted((str(k), str(v)) for k, v in params.items() if v is not None))
+        cache_key = f"crawlora:{endpoint}?{query}"
+
+        def fetch():
+            url = f"https://api.crawlora.net/api/v1/sofascore/{endpoint}"
+            try:
+                self._record_api_request()
+                response = self.session.get(
+                    url, params=params,
+                    headers={"x-api-key": self.crawlora_api_key, "Accept": "application/json"},
+                    timeout=30,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                if not isinstance(payload, dict) or payload.get("code") not in (None, 200, "200"):
+                    raise FootballAPIError(
+                        f"Crawlora {endpoint} returned {payload.get('code') if isinstance(payload, dict) else 'invalid JSON'}"
+                    )
+                data = payload.get("data") or {}
+                if not isinstance(data, dict):
+                    raise FootballAPIError(f"Crawlora {endpoint} returned an invalid data object")
+                return data
+            except (requests.RequestException, ValueError) as exc:
+                raise FootballAPIError(f"Crawlora {endpoint} request failed: {exc}") from exc
+
+        return self._cached(cache_key, ttl, fetch, force)
+
+    @staticmethod
+    def _crawlora_event_native(event):
+        """Translate Crawlora's snake_case match fields to SofaScore's native shape."""
+        if not isinstance(event, dict):
+            return {}
+        extras = event.get("extras") or {}
+        tournament = event.get("tournament") or extras.get("tournament") or {}
+        home = event.get("home_team") or extras.get("homeTeam") or {}
+        away = event.get("away_team") or extras.get("awayTeam") or {}
+        season = event.get("season") or extras.get("season") or {}
+
+        def team(value):
+            team_id = value.get("id")
+            return {
+                "id": team_id, "name": value.get("name"), "shortName": value.get("short_name"),
+                "slug": value.get("slug"), "country": value.get("country"),
+                "logo": f"https://img.sofascore.com/api/v1/team/{team_id}/image" if team_id else None,
+            }
+
+        def score(value):
+            if not isinstance(value, dict):
+                return value
+            return {"current": value.get("current"), "period1": value.get("period1"),
+                    "period2": value.get("period2")}
+
+        unique_id = tournament.get("unique_tournament_id") or tournament.get("id")
+        native = {
+            "id": event.get("id"), "slug": event.get("slug"),
+            "startTimestamp": event.get("start_timestamp"), "date": event.get("start_time"),
+            "status": event.get("status") or {}, "homeTeam": team(home), "awayTeam": team(away),
+            "homeScore": score(event.get("home_score")), "awayScore": score(event.get("away_score")),
+            "tournament": {
+                "id": tournament.get("id"), "name": tournament.get("name"),
+                "uniqueTournament": {"id": unique_id, "name": tournament.get("unique_tournament_name") or tournament.get("name")},
+                "category": {"name": tournament.get("category")},
+            },
+            "season": season,
+        }
+        round_name = event.get("round") or (extras.get("roundInfo") or {}).get("name")
+        if round_name is not None:
+            native["roundInfo"] = {"name": round_name}
+        return native
+
+    def _crawlora_route(self, route, ttl=600, force=False):
+        """Adapt Crawlora's match data for the existing football step."""
+        parsed = urlsplit(route)
+        path = parsed.path.strip("/")
+
+        if path.startswith("event/"):
+            parts = path.split("/")
+            if len(parts) == 2 and parts[1].isdigit():
+                data = self._crawlora_request("event", {"id": parts[1]}, ttl, force)
+                return {"event": self._crawlora_event_native(data.get("event") or data)}
+            if len(parts) == 3 and parts[1].isdigit() and parts[2] == "lineups":
+                data = self._crawlora_request("event-lineups", {"id": parts[1]}, ttl, force)
+                mapped = {}
+                for side in ("home", "away"):
+                    group = data.get(side) or {}
+                    players = []
+                    for row in group.get("players") or []:
+                        player = row.get("player") or {}
+                        extras = row.get("extras") or {}
+                        raw_stats = extras.get("statistics") or row.get("statistics") or {}
+                        raw_stats = self._crawlora_statistics({"statistics": raw_stats}) if isinstance(raw_stats, dict) else raw_stats
+                        players.append({
+                            "player": {**player, "shortName": player.get("short_name"),
+                                       "jerseyNumber": row.get("jersey_number")},
+                            "shirtNumber": row.get("jersey_number"), "position": row.get("position"),
+                            "substitute": bool(row.get("substitute")),
+                            "statistics": raw_stats,
+                        })
+                    extras = group.get("extras") or {}
+                    mapped[side] = {
+                        "formation": group.get("formation"), "players": players,
+                        "missingPlayers": extras.get("missingPlayers") or extras.get("missing_players") or group.get("missing_players") or [],
+                    }
+                return mapped
+            if len(parts) == 3 and parts[1].isdigit() and parts[2] == "incidents":
+                data = self._crawlora_request("event-incidents", {"id": parts[1]}, ttl, force)
+                incidents = []
+                for row in data.get("incidents") or []:
+                    player, assist = row.get("player"), row.get("assist")
+                    if not isinstance(player, dict):
+                        player = {"name": player} if player else {}
+                    if not isinstance(assist, dict):
+                        assist = {"name": assist} if assist else {}
+                    kind = str(row.get("type") or "").casefold()
+                    incidents.append({
+                        "incidentType": "goal" if "goal" in kind else "card" if "card" in kind else kind,
+                        "incidentClass": row.get("card_color") or row.get("detail") or row.get("type"),
+                        "time": row.get("time"), "player": player, "assist1": assist,
+                        "teamSide": "home" if row.get("is_home") else "away",
+                    })
+                return {"incidents": incidents}
+            if len(parts) == 3 and parts[1].isdigit() and parts[2] == "votes":
+                data = self._crawlora_request("event-votes", {"id": parts[1]}, ttl, force)
+                result = data.get("match_result") or {}
+                counts = [result.get("home"), result.get("draw"), result.get("away")]
+                try:
+                    values = [float(value or 0) for value in counts]
+                except (TypeError, ValueError):
+                    values = []
+                total = sum(values)
+                votes = {"vote1": counts[0], "voteX": counts[1], "vote2": counts[2]}
+                if total:
+                    votes.update({key: value * 100 / total for key, value in zip(
+                        ("vote1Percentage", "voteXPercentage", "vote2Percentage"), values)})
+                return {"votes": votes}
+            if len(parts) == 5 and parts[1].isdigit() and parts[2] == "player" and parts[3].isdigit() and parts[4] == "rating-breakdown":
+                data = self._crawlora_request("event-player-actions", {
+                    "id": parts[1], "player_id": parts[3],
+                }, ttl, force)
+                points = []
+                for node in self._tree_nodes(data):
+                    coords = node.get("player_coordinates") or node.get("coordinates") or node.get("position") or {}
+                    if isinstance(coords, dict) and coords.get("x") is not None and coords.get("y") is not None:
+                        points.append({"playerCoordinates": {"x": coords["x"], "y": coords["y"]}})
+                return {"actions": points}
+            if len(parts) == 5 and parts[1].isdigit() and parts[2] == "player" and parts[3].isdigit():
+                fixture_id, player_id, detail = parts[1], parts[3], parts[4]
+                if detail in {"statistics", "heatmap"}:
+                    endpoint = "event-player-statistics" if detail == "statistics" else "event-player-heatmap"
+                    data = self._crawlora_request(endpoint, {"id": fixture_id, "player_id": player_id}, ttl, force)
+                    if detail == "statistics":
+                        return {"player": data.get("player") or {}, "statistics": self._crawlora_statistics(data)}
+                    return {"heatmap": data.get("points") or []}
+
+        if path.startswith("team/") and "/events/" in path:
+            parts = path.split("/")
+            if len(parts) == 5 and parts[1].isdigit() and parts[3] in {"next", "last"}:
+                data = self._crawlora_request("team-events", {
+                    "id": parts[1], "direction": parts[3], "page": parts[4] if parts[4].isdigit() else 0,
+                }, ttl, force)
+                return {"events": [self._crawlora_event_native(item) for item in data.get("events") or []]}
+
+        if path.startswith("player/"):
+            parts = path.split("/")
+            if len(parts) == 2 and parts[1].isdigit():
+                data = self._crawlora_request("player", {"id": parts[1]}, ttl, force)
+                player = data.get("player") or data
+                return {"player": player}
+        if path == "search/all":
+            params = parse_qs(parsed.query)
+            term = (params.get("q") or [""])[0]
+            if term:
+                data = self._crawlora_request("search-typed", {"q": term, "type": "player"}, ttl, force)
+                found = data.get("players") or data.get("results") or []
+                found = [row for row in found if not row.get("type") or row.get("type") == "player"]
+                return {"players": {"results": [{"player": row} for row in found]}}
+
+        if path.startswith("unique-tournament/") and path.endswith("/seasons"):
+            parts = path.split("/")
+            if len(parts) == 3 and parts[1].isdigit():
+                data = self._crawlora_request("tournament-seasons", {"id": parts[1]}, ttl, force)
+                return {"seasons": data.get("seasons") or []}
+        if path.startswith("unique-tournament/") and path.endswith("/standings/total"):
+            parts = path.split("/")
+            if len(parts) == 6 and parts[1].isdigit() and parts[2] == "season" and parts[3].isdigit():
+                data = self._crawlora_request("standings", {"id": parts[1], "season": parts[3], "type": "total"}, ttl, force)
+                groups = data.get("groups") or []
+                return {"standings": [{"rows": [{
+                    "position": row.get("position"), "points": row.get("points"), "matches": row.get("matches"),
+                    "wins": row.get("wins"), "draws": row.get("draws"), "losses": row.get("losses"),
+                    "scoresFor": row.get("scores_for"), "scoresAgainst": row.get("scores_against"),
+                    "team": {"id": (row.get("team") or {}).get("id"), "name": (row.get("team") or {}).get("name")},
+                } for row in (group.get("rows") or [])]} for group in groups]}
+
+        raise FootballAPIError(f"No Crawlora fallback mapping for SofaScore route: {route}")
 
     def _crawlora_player_data(self, endpoint, fixture_id, player_id):
         """Fetch one player's match data from Crawlora and cache it for one day."""
@@ -301,6 +508,16 @@ class SofaScore:
                 team = team if isinstance(team, dict) else {}
                 team_id = player.get("teamId") or team.get("id")
                 team_name = player.get("teamName") or team.get("name")
+                if not team_id:
+                    if self.crawlora_api_key:
+                        try:
+                            fallback = self._crawlora_route(f"player/{pid}", ttl, force)
+                            player = fallback.get("player") or player
+                            team = player.get("team") or {}
+                            team_id = player.get("teamId") or team.get("id")
+                            team_name = player.get("teamName") or team.get("name")
+                        except FootballAPIError as exc:
+                            print(f"Crawlora player profile fallback failed for player={pid}: {exc}")
                 if not team_id and self.apify_enabled and self._apify_configured():
                     try:
                         rows = self._actor({"mode": "player", "playerId": int(pid), "maxItems": 1})
@@ -318,7 +535,7 @@ class SofaScore:
                 if not team_id:
                     raise FootballAPIError(
                         f"Не удалось определить клуб для SOFASCORE_PLAYER_ID={pid} "
-                        "по профилю SofaScore и резервному профилю Actor."
+                        "по профилю SofaScore, Crawlora и резервному профилю Actor."
                     )
                 return [{"player": {"id": player.get("id") or pid, "name": ru_name(player, "player") or ru_name(player.get("shortName"), "player")},
                          "statistics": [{"team": {"id": team_id, "name": team_name},
@@ -333,7 +550,16 @@ class SofaScore:
                         entity = (exact or matches)[0].get("player") or (exact or matches)[0]
                         return self.get("players", {"id": entity.get("id")}, ttl=ttl)
                 except FootballAPIError:
-                    pass
+                    matches = []
+                if not matches and self.crawlora_api_key:
+                    try:
+                        payload = self._crawlora_route("search/all?" + urlencode({"q": query}), ttl, force)
+                        matches = payload.get("players", {}).get("results", [])
+                        if matches:
+                            entity = (matches[0].get("player") or matches[0])
+                            return self.get("players", {"id": entity.get("id")}, ttl=ttl)
+                    except FootballAPIError as exc:
+                        print(f"Crawlora player search fallback failed for query={query!r}: {exc}")
                 rows = self._actor({"mode": "search", "searchQuery": query, "searchEntityType": "players", "maxItems": 10})
                 found = [r for r in rows if r.get("kind") == "search_result" and r.get("resultType") == "player"]
                 if found:
@@ -389,6 +615,16 @@ class SofaScore:
                     return False
 
             has_live_or_recent_final = any(is_live_or_recent_final(row) for row in rows)
+            if (not rows or (span == "both" and not has_live_or_recent_final)) and self.crawlora_api_key:
+                try:
+                    for direction in spans:
+                        crawlora_payload = self._crawlora_route(
+                            f"team/{team_id}/events/{direction}/0", ttl, force
+                        )
+                        rows.extend(_event(event) for event in crawlora_payload.get("events", []))
+                except (FootballAPIError, TypeError, ValueError) as exc:
+                    print(f"Crawlora team-events fallback failed for team={team_id}, span={span}: {exc}")
+            has_live_or_recent_final = any(is_live_or_recent_final(row) for row in rows)
             if self.apify_enabled and (not rows or (span == "both" and not has_live_or_recent_final)):
                 try:
                     actor_rows = self._actor_events(
@@ -407,12 +643,20 @@ class SofaScore:
         if endpoint == "fixtures/lineups":
             try:
                 payload = self._direct(f"event/{params.get('fixture')}/lineups", ttl, force)
-                return self._attach_lineup_teams(self._lineups(payload), params.get("fixture"), force)
+                rows = self._lineups(payload)
+                if rows and any(row.get("players") or row.get("missingPlayers") for row in rows):
+                    return self._attach_lineup_teams(rows, params.get("fixture"), force)
+                if self.crawlora_api_key:
+                    crawlora_payload = self._crawlora_route(f"event/{params.get('fixture')}/lineups", ttl, force)
+                    rows = self._lineups(crawlora_payload)
+                    if rows and any(row.get("players") or row.get("missingPlayers") for row in rows):
+                        return self._attach_lineup_teams(rows, params.get("fixture"), force)
             except FootballAPIError:
-                rows = self._actor({"mode": "event_detail", "eventIds": [str(params.get("fixture"))],
-                                    "includeLineups": True, "includeIncidents": True, "maxItems": 3})
-                detail = next((r.get("event") or r for r in rows), {})
-                return self._attach_lineup_teams(self._lineups(detail.get("lineups") or {}), params.get("fixture"), force)
+                pass
+            rows = self._actor({"mode": "event_detail", "eventIds": [str(params.get("fixture"))],
+                                "includeLineups": True, "includeIncidents": True, "maxItems": 3})
+            detail = next((r.get("event") or r for r in rows), {})
+            return self._attach_lineup_teams(self._lineups(detail.get("lineups") or {}), params.get("fixture"), force)
         if endpoint == "fixtures/events":
             try:
                 payload = self._direct(f"event/{params.get('fixture')}/incidents", ttl, force)
@@ -439,6 +683,12 @@ class SofaScore:
                 payload = next((r.get("event") or r for r in rows
                                 if str(r.get("id")) == str(fixture_id)), {})
             votes = payload.get("vote") or payload.get("votes") or {}
+            if not votes and self.crawlora_api_key:
+                try:
+                    payload = self._crawlora_route(f"event/{fixture_id}/votes", ttl, force)
+                    votes = payload.get("vote") or payload.get("votes") or {}
+                except FootballAPIError as exc:
+                    print(f"Crawlora prediction fallback failed for fixture={fixture_id}: {exc}")
             if not votes and self.apify_enabled:
                 rows = self._actor({"mode": "event_detail", "eventIds": [str(fixture_id)],
                                     "includeVotes": True, "maxItems": 3})
@@ -485,6 +735,12 @@ class SofaScore:
                     season_rows = self._direct(f"unique-tournament/{tournament}/seasons", ttl, force).get("seasons", [])
                 except FootballAPIError as exc:
                     print(f"SofaScore seasons lookup failed for tournament={tournament}: {exc}")
+                if not season_rows and self.crawlora_api_key:
+                    try:
+                        seasons_payload = self._crawlora_route(f"unique-tournament/{tournament}/seasons", ttl, force)
+                        season_rows = seasons_payload.get("seasons", [])
+                    except FootballAPIError as exc:
+                        print(f"Crawlora seasons fallback failed for tournament={tournament}: {exc}")
                 target = str(params.get("season") or "").strip().casefold()
                 def compact(value):
                     return "".join(char for char in str(value or "").casefold() if char.isalnum())
@@ -504,6 +760,15 @@ class SofaScore:
                     table_rows = (standings[0].get("rows") or []) if standings and isinstance(standings[0], dict) else []
                 except FootballAPIError as exc:
                     print(f"SofaScore standings request failed for tournament={tournament}, season={season_id}: {exc}")
+            if not table_rows and season_id and self.crawlora_api_key:
+                try:
+                    table = self._crawlora_route(
+                        f"unique-tournament/{tournament}/season/{season_id}/standings/total", ttl, force
+                    )
+                    standings = table.get("standings") or []
+                    table_rows = (standings[0].get("rows") or []) if standings and isinstance(standings[0], dict) else []
+                except FootballAPIError as exc:
+                    print(f"Crawlora standings fallback failed for tournament={tournament}, season={season_id}: {exc}")
             if not table_rows and self.apify_enabled and self._apify_configured():
                 try:
                     actor_rows = self._actor({"mode": "standings", "uniqueTournamentId": int(tournament),
@@ -612,7 +877,7 @@ class SofaScore:
                 return image
         return None
 
-    def _match_enrichment(self, fixture_id):
+    def _match_enrichment(self, fixture_id, include_player_heatmaps=False):
         """Fetch one match with player stats and heatmaps through the dedicated Actor."""
         if not fixture_id or not self.apify_enabled or not self._apify_configured():
             return {}
@@ -628,7 +893,7 @@ class SofaScore:
             "includeVotes": False,
             "includeH2H": False,
             "includeShotmap": False,
-            "includePlayerHeatmaps": False,  # This Actor fetches heatmaps for every player; keep bulk collection off.
+            "includePlayerHeatmaps": bool(include_player_heatmaps),
             "includeStandings": False,
             "includeSquad": False,
             "maxItems": 1,
@@ -719,48 +984,65 @@ class SofaScore:
             return []
         event_id, person_id = int(fixture_id), int(player_id)
         route = f"event/{event_id}/player/{person_id}/heatmap"
-        for source in (self._direct, self._api_direct):
-            try:
-                payload = source(route, ttl=3600)
-                points = payload.get("heatmap") or []
-                if isinstance(points, list):
-                    points = [point for point in points
-                              if isinstance(point, dict) and point.get("x") is not None and point.get("y") is not None]
-                    if points:
-                        return points
-            except (FootballAPIError, TypeError, ValueError) as exc:
-                print(f"SofaScore heatmap request failed ({source.__name__}) for {event_id}/{person_id}: {exc}")
-
-        if self.crawlora_api_key:
-            data = self._crawlora_player_data("event-player-heatmap", event_id, person_id)
-            points = self._heatmap_points(data.get("points") or [])
-            if points:
-                print(f"Crawlora heatmap loaded for fixture={event_id}, player={person_id}, points={len(points)}")
-                return points
-        # Use the action coordinates from rating-breakdown if no heatmap is returned.
-        route = f"event/{event_id}/player/{person_id}/rating-breakdown"
-        for source in (self._direct, self._api_direct):
-            try:
-                breakdown = source(route, ttl=3600)
-                points, seen = [], set()
-                def collect(node):
-                    if isinstance(node, dict):
-                        coords = node.get("playerCoordinates")
-                        if isinstance(coords, dict) and coords.get("x") is not None and coords.get("y") is not None:
-                            key = (coords.get("x"), coords.get("y"))
-                            if key not in seen:
-                                seen.add(key)
-                                points.append({"x": coords["x"], "y": coords["y"]})
-                        for value in node.values():
-                            collect(value)
-                    elif isinstance(node, list):
-                        for value in node:
-                            collect(value)
-                collect(breakdown)
+        try:
+            payload = self._direct(route, ttl=3600)
+            points = payload.get("heatmap") or []
+            if isinstance(points, list):
+                points = [point for point in points
+                          if isinstance(point, dict) and point.get("x") is not None and point.get("y") is not None]
                 if points:
                     return points
-            except (FootballAPIError, TypeError, ValueError) as exc:
-                print(f"SofaScore rating-breakdown request failed ({source.__name__}) for {event_id}/{person_id}: {exc}")
+        except (FootballAPIError, TypeError, ValueError) as exc:
+            print(f"SofaScore/Crawlora heatmap request failed for {event_id}/{person_id}: {exc}")
+
+        if self.crawlora_api_key:
+            try:
+                data = self._crawlora_request("event-player-heatmap", {
+                    "id": event_id, "player_id": person_id,
+                }, ttl=3600)
+                points = self._heatmap_points(data.get("points") or [])
+                if points:
+                    print(f"Crawlora heatmap loaded for fixture={event_id}, player={person_id}, points={len(points)}")
+                    return points
+            except FootballAPIError as exc:
+                print(f"Crawlora heatmap failed for {event_id}/{person_id}: {exc}")
+        # Use the action coordinates from rating-breakdown if no heatmap is returned.
+        route = f"event/{event_id}/player/{person_id}/rating-breakdown"
+        try:
+            breakdown = self._direct(route, ttl=3600)
+            points, seen = [], set()
+            def collect(node):
+                if isinstance(node, dict):
+                    coords = node.get("playerCoordinates")
+                    if isinstance(coords, dict) and coords.get("x") is not None and coords.get("y") is not None:
+                        key = (coords.get("x"), coords.get("y"))
+                        if key not in seen:
+                            seen.add(key)
+                            points.append({"x": coords["x"], "y": coords["y"]})
+                    for value in node.values():
+                        collect(value)
+                elif isinstance(node, list):
+                    for value in node:
+                        collect(value)
+            collect(breakdown)
+            if points:
+                return points
+        except (FootballAPIError, TypeError, ValueError) as exc:
+            print(f"SofaScore/Crawlora rating-breakdown request failed for {event_id}/{person_id}: {exc}")
+
+        # Apify is deliberately last. Its match actor can retrieve heatmaps for
+        # every player, so invoke it only after both direct SofaScore and Crawlora fail.
+        try:
+            match = self._match_enrichment(event_id, include_player_heatmaps=True)
+            points = []
+            for node in self._tree_nodes(match.get("playerHeatmaps") or match.get("player_heatmaps") or []):
+                if not self._id_matches(node, person_id):
+                    continue
+                points.extend(self._heatmap_points(node.get("heatmap") or node.get("points") or node))
+            if points:
+                return points
+        except (FootballAPIError, TypeError, ValueError) as exc:
+            print(f"Apify heatmap fallback failed for fixture={event_id}, player={person_id}: {exc}")
         print(f"SofaScore returned no heatmap/action coordinates for fixture={event_id}, player={person_id}")
         return []
 
@@ -769,35 +1051,37 @@ class SofaScore:
             return {}
         route = f"event/{int(fixture_id)}/player/{int(player_id)}/statistics"
         payloads = []
-        for source in (self._direct, self._api_direct):
-            try:
-                payload = source(route, ttl=900)
-                statistics = payload.get("statistics") or {}
-                if isinstance(statistics, list):
-                    mapped = {}
-                    for entry in statistics:
-                        if not isinstance(entry, dict):
-                            continue
-                        key = entry.get("name") or entry.get("key") or entry.get("statistic")
-                        value = entry.get("value")
-                        if key and value is not None:
-                            mapped[str(key)] = value
-                    statistics = mapped or (statistics[0] if statistics and isinstance(statistics[0], dict) else {})
-                if isinstance(statistics, dict):
-                    payloads.append((len(statistics), payload, statistics))
-            except (FootballAPIError, TypeError, ValueError) as exc:
-                print(f"SofaScore player statistics request failed ({source.__name__}) for {fixture_id}/{player_id}: {exc}")
+        try:
+            payload = self._direct(route, ttl=900)
+            statistics = payload.get("statistics") or {}
+            if isinstance(statistics, list):
+                mapped = {}
+                for entry in statistics:
+                    if not isinstance(entry, dict):
+                        continue
+                    key = entry.get("name") or entry.get("key") or entry.get("statistic")
+                    value = entry.get("value")
+                    if key and value is not None:
+                        mapped[str(key)] = value
+                statistics = mapped or (statistics[0] if statistics and isinstance(statistics[0], dict) else {})
+            if isinstance(statistics, dict) and statistics:
+                payloads.append((len(statistics), payload, statistics))
+        except (FootballAPIError, TypeError, ValueError) as exc:
+            print(f"SofaScore/Crawlora player statistics failed for {fixture_id}/{player_id}: {exc}")
+
         if not payloads and self.crawlora_api_key:
-            data = self._crawlora_player_data("event-player-statistics", fixture_id, player_id)
-            statistics = self._crawlora_statistics(data)
-            if statistics:
-                payloads.append((len(statistics), {
-                    "player": data.get("player") or {}, "statistics": statistics
-                }, statistics))
-                print(
-                    f"Crawlora player statistics loaded for fixture={fixture_id}, "
-                    f"player={player_id}, fields={len(statistics)}"
-                )
+            try:
+                data = self._crawlora_request("event-player-statistics", {
+                    "id": fixture_id, "player_id": player_id,
+                }, ttl=900)
+                statistics = self._crawlora_statistics(data)
+                if statistics:
+                    payloads.append((len(statistics), {
+                        "player": data.get("player") or {}, "statistics": statistics
+                    }, statistics))
+                    print(f"Crawlora player statistics loaded for fixture={fixture_id}, player={player_id}, fields={len(statistics)}")
+            except FootballAPIError as exc:
+                print(f"Crawlora player statistics failed for {fixture_id}/{player_id}: {exc}")
         if not payloads:
             enriched = self._enriched_player_stats(fixture_id, player_id)
             if enriched:
