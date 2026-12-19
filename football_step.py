@@ -22,6 +22,11 @@ from glossary import take_name_fallbacks
 MSK = ZoneInfo("Europe/Moscow")
 UTC = timezone.utc
 
+# Состав проверяем только в последние 3 часа (раньше официального состава не бывает),
+# а если источник не отдаёт признак confirmed — не раньше чем за 75 минут до начала.
+LINEUP_CHECK_WINDOW = timedelta(hours=3)
+LINEUP_NO_FLAG_FALLBACK = timedelta(minutes=75)
+
 def _gemini_name_pool():
     global _NAME_REVIEW_POOL, _NAME_REVIEW_POOL_READY
     if _NAME_REVIEW_POOL_READY:
@@ -940,11 +945,11 @@ def run_football_step():
         elif status_short in scheduled_statuses and not tracked.get("pre_posted") and remaining < timedelta(hours=1):
             print(f"fixture_id={fixture_key}: окно предматчевого анонса закрыто (до начала меньше 1 часа).")
 
-        # Проверяем состав в пределах 12-часового окна и во время игры.
+        # Проверяем состав в пределах окна LINEUP_CHECK_WINDOW и во время игры.
         # Как только источник сообщает завершённый статус, состав уже не публикуем.
         if (not tracked.get("lineup_posted")
                 and (status_short in scheduled_statuses or is_live)
-                and (is_live or remaining <= timedelta(hours=12))):
+                and (is_live or remaining <= LINEUP_CHECK_WINDOW)):
             last = parse_dt(tracked.get("last_lineup_check"))
             if not last or now - last >= timedelta(minutes=45):
                 tracked["last_lineup_check"] = now.isoformat()
@@ -953,7 +958,19 @@ def run_football_step():
                     league.get("id"), league.get("season"), tracked.get("team_id")
                 )
                 write_state(state)
-                if lineup_status in {"starter", "bench"}:
+                # SofaScore заранее отдаёт ПРЕДПОЛАГАЕМЫЙ состав (confirmed=false).
+                # Публикуем только официальный. Если источник не даёт флаг вообще
+                # (Crawlora/Actor), считаем состав официальным не раньше чем за 75 минут.
+                flags = [r.get("confirmed") for r in rows or []]
+                if any(f is True for f in flags):
+                    lineup_confirmed = True
+                elif any(f is False for f in flags):
+                    lineup_confirmed = False
+                else:
+                    lineup_confirmed = is_live or remaining <= LINEUP_NO_FLAG_FALLBACK
+                if rows and not lineup_confirmed:
+                    print(f"Состав fixture_id={fixture_key} предварительный (confirmed=false), жду официальный.")
+                elif lineup_status in {"starter", "bench"}:
                     ok = _lineup_post(api, tracked, fixture, rows, selected_team, lineup_status)
                     if ok:
                         tracked["lineup_posted"] = True
