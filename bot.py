@@ -4892,18 +4892,36 @@ def _looks_translated_to_russian(original: str, translated: str) -> bool:
         print("  Перевод не требуется: текст — название торговой марки, оставляем как есть")
         return True
 
-    cyrillic_count = len(re.findall(r"[а-яА-ЯёЁ]", translated))
-    latin_count = len(re.findall(r"[a-zA-Z]", translated))
+    # Перед подсчётом букв убираем «нейтральные» куски, которые переводчик
+    # корректно оставляет на латинице: служебные маркеры @@AH0@@/@@DNT0@@
+    # (иначе буквы AH/DNT считались бы латиницей), ссылки, @упоминания и
+    # #хэштеги. Если после этого латиницы почти не осталось — перевод принят.
+    cleaned = re.sub(r"@@[A-Za-z]+\d+@@", " ", translated)
+    cleaned = re.sub(r"https?://\S+|www\.\S+", " ", cleaned)
+    cleaned = re.sub(r"(?<!\w)[@#]\w+", " ", cleaned)
+
+    cyrillic_count = len(re.findall(r"[а-яА-ЯёЁ]", cleaned))
+    latin_count = len(re.findall(r"[a-zA-Z]", cleaned))
+
+    def _reject(reason: str) -> bool:
+        # Диагностика: без неё по логу не видно, какой именно текст не прошёл.
+        print(
+            f"  Проверка «это русский текст?» отклонила перевод ({reason}; "
+            f"кириллица={cyrillic_count}, латиница={latin_count})\n"
+            f"    оригинал: {original[:150]!r}\n"
+            f"    перевод:  {translated[:150]!r}"
+        )
+        return False
 
     # Если в переведённом тексте вообще нет кириллицы (и есть значимый объём
     # текста) — почти наверняка перевод не произошёл.
     if cyrillic_count == 0 and latin_count >= 8:
-        return False
+        return _reject("нет кириллицы")
 
-    # Если латиницы заметно больше, чем кириллицы (с запасом на имена,
-    # хэштеги и т.п.) — тоже подозрительно похоже на неудавшийся перевод.
+    # Если латиницы заметно больше, чем кириллицы (с запасом на имена и т.п.) —
+    # тоже подозрительно похоже на неудавшийся перевод.
     if latin_count > 0 and cyrillic_count > 0 and latin_count > cyrillic_count * 2 and cyrillic_count < 15:
-        return False
+        return _reject("латиницы больше чем вдвое")
 
     return True
 
