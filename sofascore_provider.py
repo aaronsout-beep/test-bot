@@ -833,7 +833,7 @@ class SofaScore:
                     "type": missing.get("type") or missing.get("status"),
                 })
             result.append({"team": {"id": team.get("id"), "name": ru_name(team, "team"), "logo": team.get("logo")},
-                           "formation": entry.get("formation"), "startXI": start,
+                           "formation": entry.get("formation"), "confirmed": payload.get("confirmed"), "startXI": start,
                            "substitutes": bench, "players": people, "missingPlayers": missing_players})
         return result
 
