@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import requests
 
+from crawlora_pool import CrawloraPool
 from api_football_provider import ASSETS, FootballAPIError, write_state
 from glossary import ru_injury, ru_name
 
@@ -87,7 +88,10 @@ class SofaScore:
         self.session.headers.update({"User-Agent": "Mozilla/5.0 (compatible; BotFleetControl/1.0)", "Accept": "application/json",
                                     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8", "X-Language": "ru",
                                     "Referer": "https://www.sofascore.com/ru/"})
-        self.crawlora_api_key = (os.environ.get("CRAWLORA_API_KEY") or "").strip()
+        # Пул ключей Crawlora (CRAWLORA_API_KEYS и/или CRAWLORA_API_KEY).
+        # crawlora_api_key оставлен как признак «Crawlora настроен» для проверок ниже.
+        self.crawlora_pool = CrawloraPool(on_attempt=self._record_api_request)
+        self.crawlora_api_key = self.crawlora_pool.keys[0] if self.crawlora_pool.keys else ""
         self.apify_pool_url = (os.environ.get("APIFY_POOL_URL") or "").strip().rstrip("/")
         self.apify_pool_secret = (os.environ.get("APIFY_POOL_SECRET") or "").strip()
         self.apify_token = (os.environ.get("APIFY_TOKEN") or "").strip()
@@ -168,7 +172,7 @@ class SofaScore:
     def _crawlora_request(self, endpoint, params, ttl=600, force=False):
         """Call Crawlora as the first reserve after both official SofaScore hosts."""
         if not self.crawlora_api_key:
-            raise FootballAPIError("CRAWLORA_API_KEY is not configured")
+            raise FootballAPIError("CRAWLORA_API_KEYS / CRAWLORA_API_KEY is not configured")
         query = urlencode(sorted((str(k), str(v)) for k, v in params.items() if v is not None))
         cache_key = f"crawlora:{endpoint}?{query}"
 
@@ -176,11 +180,7 @@ class SofaScore:
             url = f"https://api.crawlora.net/api/v1/sofascore/{endpoint}"
             try:
                 self._record_api_request()
-                response = self.session.get(
-                    url, params=params,
-                    headers={"x-api-key": self.crawlora_api_key, "Accept": "application/json"},
-                    timeout=30,
-                )
+                response = self.crawlora_pool.get(self.session, url, params=params, timeout=30)
                 response.raise_for_status()
                 payload = response.json()
                 if not isinstance(payload, dict) or payload.get("code") not in (None, 200, "200"):
@@ -376,11 +376,8 @@ class SofaScore:
             url = f"https://api.crawlora.net/api/v1/sofascore/{endpoint}"
             try:
                 self._record_api_request()
-                response = self.session.get(
-                    url,
-                    params={"id": event_id, "player_id": person_id},
-                    headers={"x-api-key": self.crawlora_api_key, "Accept": "application/json"},
-                    timeout=30,
+                response = self.crawlora_pool.get(
+                    self.session, url, params={"id": event_id, "player_id": person_id}, timeout=30,
                 )
                 if response.status_code == 404:
                     return {}
